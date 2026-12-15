@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -123,6 +124,7 @@ class Update:
         self.pending = self.config / "update-pending.json"
         self.phase = "preflight"
         self.stopped = []
+        self.groups = {}
         self.fences = []
         self.fence_plan = {}
         self.cutover = False
@@ -428,13 +430,22 @@ class Update:
             created = not dropin.parent.exists()
             if created:
                 dropin.parent.mkdir(mode=0o755)
-            host.atomic(dropin, f"[Unit]\nConditionPathExists=!{self.pending}\n".encode(), 0o644, exclusive=True)
+            content = f"[Unit]\nConditionPathExists=!{self.pending}\n"
+            if unit == self.proxy_unit:
+                # A live SSE response can outlast any graceful QUIT deadline.
+                # Use nginx fast shutdown only while starts are fenced.
+                content += "[Service]\nKillSignal=SIGTERM\nTimeoutStopSec=15s\nSendSIGKILL=no\n"
+            host.atomic(dropin, content.encode(), 0o644, exclusive=True)
             self.fences.append((dropin, created))
             sync_dir(dropin.parent)
             sync_dir(host.UNITS)
         self.manager("daemon-reload")
         self.check_fences()
-        self.stop(*(unit for unit in self.units if unit != self.agent_unit))
+        # Remember the original cgroups before systemd clears ControlGroup.
+        self.groups = {unit: self.service_group(unit) for unit in self.units}
+        if self.proxy_unit:
+            self.stop(self.proxy_unit)
+        self.stop(WEB_UNIT)
         self.idle(disconnected=True)
         self.check_agent_children()
         self.stop(self.agent_unit)
@@ -449,6 +460,22 @@ class Update:
                     and self.property(unit, "NeedDaemonReload") == "no" and self.pending.is_file(),
                     f"Update start fence is not effective for {unit}.")
 
+        if self.proxy_unit:
+            policy = self.effective(self.proxy_unit, "Service", "KillMode", "KillSignal",
+                                    "TimeoutStopUSec", "SendSIGKILL")
+            require(policy == ["control-group", signal.SIGTERM, 15_000_000, False],
+                    "Private proxy maintenance stop policy is not effective.")
+
+    def service_group(self, unit):
+        group = self.property(unit, "ControlGroup")
+        require(group.startswith("/") and group.strip("/") and ".." not in Path(group).parts,
+                f"Cannot identify the cgroup for {unit}.")
+        directory = Path("/sys/fs/cgroup") / group.lstrip("/")
+        require("populated 1" in (directory / "cgroup.events").read_text().splitlines()
+                and self.property(unit, "MainPID") in (directory / "cgroup.procs").read_text().split(),
+                f"Cannot verify the active cgroup for {unit}.")
+        return directory
+
     def check_agent_children(self):
         group = self.property(self.agent_unit, "ControlGroup")
         require(group.startswith("/") and ".." not in Path(group).parts, "Cannot identify the local agent cgroup.")
@@ -458,8 +485,19 @@ class Update:
 
     def check_stopped(self, units):
         for unit in units:
-            require(self.property(unit, "ActiveState") == "inactive" and self.property(unit, "MainPID") == "0",
+            require(self.property(unit, "ActiveState") == "inactive" and self.property(unit, "MainPID") == "0"
+                    and self.property(unit, "Result") == "success",
                     f"Could not verify {unit} stopped.")
+
+            if unit in self.groups:
+                group = self.groups[unit]
+                try:
+                    events = (group / "cgroup.events").read_text().splitlines()
+                except FileNotFoundError:
+                    # systemd normally removes an empty service cgroup.
+                    require(not host.exists(group), f"Cannot verify the cgroup for {unit}.")
+                else:
+                    require("populated 0" in events, f"Processes remain in the cgroup for {unit}.")
 
     def stop(self, *units):
         self.stopped.extend(units)
@@ -594,6 +632,8 @@ class Update:
                 require(stat.S_ISREG(os.fstat(lock.fileno()).st_mode), "Unsafe local agent spool lock.")
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.idle(disconnected=True)
+                self.check_fences()
+                self.check_stopped(self.units)
                 self.backup()
                 self.stage()
                 self.idle(disconnected=True)

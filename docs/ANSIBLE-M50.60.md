@@ -20,7 +20,7 @@ Repository, exakten Tag und **SHA-256 von roadmapper.py über einen unabhängige
 set -eu
 umask 077
 repo='OWNER/REPOSITORY'
-tag='v2.0.0-m50.60.rc3'
+tag='v2.0.0-m50.60.rc4'
 pin='UNABHAENGIG_BESTAETIGTE_64_HEXZEICHEN'
 dir=$(mktemp -d /root/roadmapper-release.XXXXXXXX)
 cd "$dir"
@@ -66,13 +66,15 @@ Ohne `--apply` erfolgt die Prüfung. Apply wiederholt sie vor dem Eingriff. Pake
 
 ## Backup und Update
 
+RC4 unterstützt die bestehenden Units ohne Umbau. Clients vor der Wartung schließen. Beim privaten nginx trennt der Helper offene HTTP- und SSE-Verbindungen per SIGTERM, bevor der Webdienst stoppt. Die temporäre Startsperre begrenzt diesen Proxy-Stopp auf 15 Sekunden ohne SIGKILL. Die Prüfung benötigt cgroup v2. Bei fehlgeschlagenem Stopp keine Sicherung oder Umschaltung erzwingen. Wiederanlauf, HTTPS, Heartbeat und ein eventuell verbliebenes /etc/roadmapper/update-pending.json prüfen. Den Marker niemals manuell umgehen. Shared-Nginx läuft weiter.
+
 **Jede zusätzliche Registrierung, auch deaktiviert, sperrt den Controller-Wechsel.** Nicht durch Löschen oder direkte DB-Eingriffe umgehen. Bei bestehender Sperre den Wechsel zurückstellen. Alle Jobs, Git- und Freigabevorgänge abschließen und Berichte bestätigen lassen. Im Wartungsfenster vor jedem Wechsel die Datenbank und Installation sichern.
 
 ```bash
 rm_release recovery
 ```
 
-Für ein Backup einer RC1- oder RC2-Installation den geprüften **RC3-Launcher** mit dem RC3-Tag und dem dazugehörigen Pin verwenden. Der Recovery-Aufruf ändert das installierte Release nicht. Das autorisierte Ziel muss dauerhaft, kanonisch und root-eigen (0700) sein, mit root-kontrollierten Eltern und ohne Überschneidung mit den Quellbäumen. Lokale Backups auf demselben Dateisystem sind ohne Rückfrage zulässig, auch automatisiert. Bei Verlust dieses Dateisystems können auch lokale Sicherungen verloren gehen. Die Warnung auf stderr blockiert den Lauf nicht. Eine unabhängige Kopie wird empfohlen. Ein anderer Mount oder Netzspeicher garantiert keine physische Trennung. Bei vorgesehenem Fremdmedium vor jedem Lauf dessen Einbindung prüfen. Die separate Retention verlangt weiterhin ein vom Root-Dateisystem verschiedenes dauerhaftes Dateisystem.
+Für ein Backup einer RC1-, RC2- oder RC3-Installation den geprüften **RC4-Launcher** mit dem RC4-Tag und dem dazugehörigen Pin verwenden. Der Recovery-Aufruf ändert das installierte Release nicht. Das autorisierte Ziel muss dauerhaft, kanonisch und root-eigen (0700) sein, mit root-kontrollierten Eltern und ohne Überschneidung mit den Quellbäumen. Lokale Backups auf demselben Dateisystem sind ohne Rückfrage zulässig, auch automatisiert. Bei Verlust dieses Dateisystems können auch lokale Sicherungen verloren gehen. Die Warnung auf stderr blockiert den Lauf nicht. Eine unabhängige Kopie wird empfohlen. Ein anderer Mount oder Netzspeicher garantiert keine physische Trennung. Bei vorgesehenem Fremdmedium vor jedem Lauf dessen Einbindung prüfen. Die separate Retention verlangt weiterhin ein vom Root-Dateisystem verschiedenes dauerhaftes Dateisystem.
 
 Im frisch ausgegebenen Recovery-Verzeichnis docs/ANSIBLE-M50.50.md lesen. Auf einem vorbereiteten privaten Backupziel mit genügend Platz dort `bash ansible/recovery-local.sh backup /mnt/roadmapper-backups --tls-scope owned` ausführen. Bei externer PKI `--tls-scope external` wählen und die PKI separat sichern. Sicherung samt ausgegebener SHA-256 unabhängig prüfen und geschützt getrennt verwahren. Für Restore und Rollback gelten die separaten Bestätigungen und Kompatibilitätsgrenzen der Recovery-Anleitung. Ein älteres Update-Archiv ist kein allgemeines Rollbackziel.
 
@@ -89,7 +91,7 @@ Erwartet werden Ready, Verified und Already verified. Im Browser Build, Agent, H
 
 ## Optionaler externer Agent
 
-Für den Tag `v2.0.0-m50.60.rc3` lädt der Launcher `roadmapper-agent-ansible-2.0.0-m50.60.rc3-linux-amd64.tar.gz`. Die Version im Dateinamen steht stets ohne führendes `v`. Dieses Bundle enthält Playbook, Wheels und das innere Paket `roadmapper-external-agent-<version>-linux-amd64.tar.gz`. Der separate WebUI-Download `roadmapper-agent-<version>-linux-amd64.tar.gz` enthält den Shell-Installer. Die drei Archive sind nicht austauschbar.
+Für den Tag `v2.0.0-m50.60.rc4` lädt der Launcher `roadmapper-agent-ansible-2.0.0-m50.60.rc4-linux-amd64.tar.gz`. Die Version im Dateinamen steht stets ohne führendes `v`. Dieses Bundle enthält Playbook, Wheels und das innere Paket `roadmapper-external-agent-<version>-linux-amd64.tar.gz`. Der separate WebUI-Download `roadmapper-agent-<version>-linux-amd64.tar.gz` enthält den Shell-Installer. Die drei Archive sind nicht austauschbar.
 
 **Vor Agents → New agent die Updatesperre beachten.** Diese Entscheidung blockiert weitere Controller-Updates auch nach Deaktivierung. Nur nach bewusster Entscheidung registrieren. Auf dem Agent-Ziel ebenfalls den Vertrauensblock ausführen. Die root-private Datei /root/registration.private enthält genau drei Zeilen mit HTTPS-Origin, UUID und Token. Eine getrennte /root/agent.json enthält nur die Auswahl, zum Beispiel
 

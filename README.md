@@ -6,15 +6,15 @@ verwenden. Repository, Tag und Launcher-Prüfsumme unabhängig bestätigen.
 
 [Installation, Update, Agent und Sicherung](docs/ANSIBLE-M50.60.md)
 
-Für die Beispielversion 2.0.0-m50.60.rc3 gehören diese sechs Dateien zum Release.
+Für die Beispielversion 2.0.0-m50.60.rc4 gehören diese sechs Dateien zum Release.
 Der Tag hat zusätzlich ein führendes v.
 
 * roadmapper.py
 * SHA256SUMS
-* roadmapper-install-2.0.0-m50.60.rc3-linux-amd64.tar.gz
-* roadmapper-update-2.0.0-m50.60.rc3-linux-amd64.tar.gz
-* roadmapper-agent-ansible-2.0.0-m50.60.rc3-linux-amd64.tar.gz
-* roadmapper-recovery-2.0.0-m50.60.rc3-linux-amd64.tar.gz
+* roadmapper-install-2.0.0-m50.60.rc4-linux-amd64.tar.gz
+* roadmapper-update-2.0.0-m50.60.rc4-linux-amd64.tar.gz
+* roadmapper-agent-ansible-2.0.0-m50.60.rc4-linux-amd64.tar.gz
+* roadmapper-recovery-2.0.0-m50.60.rc4-linux-amd64.tar.gz
 
 Eigene Komponenten stehen unter MIT. Siehe LICENSE und THIRD-PARTY.md.
 
