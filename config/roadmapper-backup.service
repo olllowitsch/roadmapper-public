@@ -1,0 +1,10 @@
+[Unit]
+Description=Roadmapper full backup to the configured external filesystem
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/opt/roadmapper/current/scripts/backup.sh --retention-managed --destination /mnt/roadmapper-backup/private
+TimeoutStartSec=infinity

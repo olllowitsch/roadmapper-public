@@ -1,0 +1,5 @@
+{
+  "origin": "https://roadmapper.example.invalid",
+  "agent_id": "00000000-0000-0000-0000-000000000000",
+  "token_file": "/run/credentials/roadmapper-agent.service/agent-token"
+}

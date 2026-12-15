@@ -1,0 +1,75 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const outputLimit = 256 * 1024
+
+type limitedOutput struct {
+	size      int
+	truncated bool
+	capture   func([]byte)
+}
+
+func (out *limitedOutput) Write(p []byte) (int, error) {
+	length := min(len(p), outputLimit-out.size)
+	if length > 0 && out.capture != nil {
+		out.capture(p[:length])
+	}
+	out.size += length
+	out.truncated = out.truncated || length < len(p)
+	return len(p), nil
+}
+
+type jobResult struct {
+	CodexFinishedAt string  `json:"codex_finished_at,omitempty"`
+	OutputCount     *int    `json:"final_sequence,omitempty"`
+	FinishedAt      string  `json:"finished_at"`
+	ExitCode        *int    `json:"exit_code"`
+	Failure         *string `json:"failure"`
+	Stdout          []byte  `json:"stdout"`
+	Stderr          []byte  `json:"stderr"`
+	StdoutTruncated bool    `json:"stdout_truncated"`
+	StderrTruncated bool    `json:"stderr_truncated"`
+	SessionID       string  `json:"session_id,omitempty"`
+	Result          string  `json:"result,omitempty"`
+	Cancelled       bool    `json:"cancelled,omitempty"`
+	LaunchID        string  `json:"launch_id,omitempty"`
+}
+
+func stamp() string {
+	return time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
+func jobFailure(reason string) *jobResult {
+	return &jobResult{FinishedAt: stamp(), Failure: &reason, Stdout: []byte{}, Stderr: []byte{}}
+}
+
+func shell(workspace *os.File, prompt string, cancelled func() bool, started func(int), capture func(string, []byte)) *jobResult {
+	cmd := exec.Command("/bin/sh", "-c", "umask 077; exec /bin/sh -s")
+	// The child changes directory before exec closes the pinned directory fd.
+	cmd.Dir = fmt.Sprintf("/proc/self/fd/%d", workspace.Fd())
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp", "LANG=C"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.Stdin = strings.NewReader(prompt + "\n")
+	stdout := limitedOutput{capture: func(data []byte) { capture("stdout", data) }}
+	stderr := limitedOutput{capture: func(data []byte) { capture("stderr", data) }}
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	process := runProcess(cmd, cancelled, started)
+	if !process.confirmed {
+		return nil
+	}
+	if process.code == nil && !process.cancelled {
+		return jobFailure("sandbox_start_failed")
+	}
+	return &jobResult{
+		FinishedAt: stamp(), ExitCode: process.code, Cancelled: process.cancelled,
+		StdoutTruncated: stdout.truncated, StderrTruncated: stderr.truncated,
+	}
+}

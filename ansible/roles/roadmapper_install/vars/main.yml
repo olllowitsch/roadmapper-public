@@ -1,0 +1,12 @@
+---
+rm_config: /etc/roadmapper
+rm_state: /var/lib/roadmapper
+rm_agent_account: "{{ rm_settings.agent_account | default('roadmapper-agent') }}"
+rm_agent_unit_name: "{{ rm_agent_account }}.service"
+rm_agent: "/var/lib/{{ rm_agent_account }}"
+rm_prefix: /opt/roadmapper
+rm_release: "{{ rm_prefix }}/current"
+rm_units: /etc/systemd/system
+rm_pg_bin: "/usr/lib/postgresql/{{ rm_settings.pg_major }}/bin"
+rm_payload: "{{ roadmapper_release_root }}/payload.tar.gz"
+rm_helper: "{{ role_path }}/files"

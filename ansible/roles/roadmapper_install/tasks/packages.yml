@@ -1,0 +1,107 @@
+---
+- name: Identify missing Ubuntu packages
+  ansible.builtin.command:
+    argv: [dpkg-query, -W, "-f=${db:Status-Status}", "{{ item }}"]
+  loop: "{{ ['curl', 'openssl', 'git']
+            + (['postgresql-' ~ roadmapper_postgresql_major] if rm_settings.host_mode == 'dedicated' else [])
+            + (['nginx'] if rm_settings.proxy == 'nginx_private' else []) }}"
+  register: rm_packages
+  changed_when: false
+  failed_when: rm_packages.rc not in [0, 1]
+
+- name: List packages that require installation
+  ansible.builtin.set_fact:
+    rm_missing: "{{ rm_packages.results | rejectattr('stdout', 'equalto', 'installed') | map(attribute='item') | list }}"
+    rm_bootstrap_pg: "{{ 'postgresql-' ~ roadmapper_postgresql_major in
+                         (rm_packages.results | rejectattr('stdout', 'equalto', 'installed') | map(attribute='item') | list) }}"
+
+- name: Require explicit package management on a dedicated host
+  ansible.builtin.assert:
+    that:
+      - rm_missing | length == 0 or rm_settings.install_packages
+      - "'nginx' not in rm_missing or rm_settings.proxy == 'nginx_private'"
+    fail_msg: "Prepare the required Ubuntu packages before installation: {{ rm_missing | join(', ') }}."
+
+- name: Check package-managed PostgreSQL and Nginx paths before installing a fresh service
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop: "{{ (['/etc/postgresql', '/var/lib/postgresql'] if rm_bootstrap_pg else [])
+            + (['/etc/nginx', '/var/lib/nginx', '/etc/systemd/system/nginx.service'] if 'nginx' in rm_missing else []) }}"
+  register: rm_package_paths
+
+- name: Refuse implicit package provisioning over existing service configuration
+  ansible.builtin.assert:
+    that:
+      - not item.stat.exists
+    fail_msg: "Existing service path {{ item.item }}. Prepare the required packages explicitly."
+  loop: "{{ rm_package_paths.results }}"
+
+- name: Require the Ubuntu default cluster endpoint for automatic PostgreSQL provisioning
+  ansible.builtin.assert:
+    that:
+      - rm_settings.socket in ['/run/postgresql', '/var/run/postgresql']
+      - rm_settings.pg_port == 5432
+    fail_msg: Fresh Ubuntu package provisioning uses the default cluster. Prepare a custom cluster separately.
+  when: rm_bootstrap_pg
+
+- name: Audit dpkg before planning package installation
+  ansible.builtin.command:
+    argv: [dpkg, --audit]
+  environment:
+    LC_ALL: C
+  register: rm_dpkg_audit
+  changed_when: false
+  failed_when: rm_dpkg_audit.rc != 0 or rm_dpkg_audit.stdout | trim | length > 0
+  when: rm_missing | length > 0
+
+- name: Resolve APT candidates without changing package indexes
+  ansible.builtin.command:
+    argv: [apt-cache, "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=", policy, "{{ item }}"]
+  environment:
+    LC_ALL: C
+  loop: "{{ rm_missing }}"
+  register: rm_candidates
+  changed_when: false
+
+- name: Require an indexed candidate for each missing package
+  ansible.builtin.assert:
+    that:
+      - >-
+        item.stdout is search('(?m)^  Candidate: [0-9][A-Za-z0-9.+:~_-]*$')
+    fail_msg: "No APT candidate for {{ item.item }}. Prepare the package or refresh the APT indexes separately."
+  loop: "{{ rm_candidates.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Use the same candidate versions for simulation and installation
+  ansible.builtin.set_fact:
+    rm_pinned_packages: >-
+      {{ (rm_pinned_packages | default([])) +
+         [item.item ~ '=' ~ (item.stdout | regex_search('(?m)(?<=^  Candidate: )[0-9][A-Za-z0-9.+:~_-]*$'))] }}
+  loop: "{{ rm_candidates.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Simulate the missing-package install with the current APT indexes
+  ansible.builtin.command:
+    argv: "{{ ['apt-get', '--simulate', '--no-install-recommends',
+              '-o', 'Dir::Cache::pkgcache=', '-o', 'Dir::Cache::srcpkgcache=',
+              'install'] + rm_pinned_packages }}"
+  environment:
+    LC_ALL: C
+  register: rm_apt_plan
+  changed_when: false
+  failed_when: false
+  when: rm_missing | length > 0
+
+- name: Require an APT plan that only adds packages
+  ansible.builtin.assert:
+    that:
+      - rm_apt_plan.rc == 0
+      - rm_apt_plan.stdout is not search('(?m)^(?:Remv|Purg) |^Inst [^ ]+ \[')
+    fail_msg: >-
+      APT cannot install {{ rm_missing | join(', ') }} without changing installed packages,
+      or the simulation failed. Prepare dependencies or refresh the APT indexes separately.
+      APT plan (exit {{ rm_apt_plan.rc }}): {{ rm_apt_plan.stdout }} {{ rm_apt_plan.stderr }}
+  when: rm_missing | length > 0

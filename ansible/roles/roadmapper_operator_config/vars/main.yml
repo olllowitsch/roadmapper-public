@@ -1,0 +1,3 @@
+---
+roadmapper_operator_file: "{{ lookup('ansible.builtin.env', 'ROADMAP_ANSIBLE_OPERATOR_CONFIG') }}"
+roadmapper_release_root: "{{ playbook_dir | dirname | realpath }}"

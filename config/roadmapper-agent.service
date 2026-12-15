@@ -1,0 +1,24 @@
+[Unit]
+Description=Roadmapper Agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+LoadCredential=agent-token:/etc/roadmapper-agent/agent-token
+ExecStart=/opt/roadmapper-agent/current/bin/roadmapper-agent -config /etc/roadmapper-agent/agent.json
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+pid /run/roadmapper-proxy/nginx.pid;
+error_log stderr;
+worker_processes 1;
+events { worker_connections 128; }
+http {
+    client_body_temp_path /run/roadmapper-proxy/body;
+    proxy_temp_path /run/roadmapper-proxy/proxy;
+    fastcgi_temp_path /run/roadmapper-proxy/fastcgi;
+    uwsgi_temp_path /run/roadmapper-proxy/uwsgi;
+    scgi_temp_path /run/roadmapper-proxy/scgi;
+    include {{ rm_config }}/site.conf;
+}

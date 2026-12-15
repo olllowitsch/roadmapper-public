@@ -1,0 +1,24 @@
+---
+- name: Manage the external Roadmapper Agent on this host
+  hosts: localhost
+  become: false
+  gather_facts: false
+  tasks:
+    - name: Validate selection and manage only the external Agent
+      ansible.builtin.command:
+        argv: >-
+          {{ [ansible_playbook_python,
+              playbook_dir ~ '/roles/roadmapper_external_agent/files/deploy.py',
+              agent_action, agent_archive, agent_sha256, agent_version, agent_id]
+             + (['--check'] if ansible_check_mode else [])
+             + (['--maintenance-confirmed'] if agent_maintenance_confirmed | default(false) | bool else [])
+             + (['--credentials', agent_credential_file] if agent_credential_file is defined else [])
+             + (['--ca', agent_ca_file] if agent_ca_file is defined else [])
+             + (['--workspace'] | product(agent_workspaces | default([])) | flatten) }}
+      check_mode: false
+      register: external_agent
+      changed_when: "'changed' in external_agent.stdout_lines"
+
+    - name: Show external Agent result
+      ansible.builtin.debug:
+        var: external_agent.stdout_lines

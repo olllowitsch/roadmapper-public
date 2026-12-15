@@ -1,0 +1,41 @@
+---
+- name: Require an external operator configuration path
+  ansible.builtin.assert:
+    that:
+      - roadmapper_operator_file is abs
+      - roadmapper_operator_file | realpath != roadmapper_release_root
+      - not (roadmapper_operator_file | realpath).startswith(roadmapper_release_root ~ '/')
+    fail_msg: Set ROADMAP_ANSIBLE_OPERATOR_CONFIG to an absolute file path outside the checkout or staged release.
+
+- name: Inspect the operator configuration file
+  ansible.builtin.stat:
+    path: "{{ roadmapper_operator_file | realpath }}"
+    get_attributes: false
+    get_checksum: false
+    get_mime: false
+  register: roadmapper_operator_stat
+
+- name: Require a readable operator configuration file
+  ansible.builtin.assert:
+    that:
+      - roadmapper_operator_stat.stat.isreg | default(false)
+      - roadmapper_operator_stat.stat.readable | default(false)
+    fail_msg: Create a readable regular file at ROADMAP_ANSIBLE_OPERATOR_CONFIG using ansible/operator.example.yml.
+
+- name: Read the operator configuration
+  block:
+    - name: Load the external YAML under a dedicated variable
+      ansible.builtin.include_vars:
+        file: "{{ roadmapper_operator_file | realpath }}"
+        name: roadmapper_operator
+      no_log: true
+  rescue:
+    - name: Report an invalid operator configuration file
+      ansible.builtin.fail:
+        msg: ROADMAP_ANSIBLE_OPERATOR_CONFIG must contain a valid YAML mapping.
+
+- name: Verify the explicit host mode
+  ansible.builtin.assert:
+    that:
+      - (roadmapper_operator.host_mode | default('')) in ['dedicated', 'shared']
+    fail_msg: Set host_mode to dedicated or shared in ROADMAP_ANSIBLE_OPERATOR_CONFIG.

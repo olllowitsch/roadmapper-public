@@ -1,0 +1,18 @@
+---
+- name: Validate the local Roadmapper installation profile
+  hosts: localhost
+  become: false
+  gather_facts: false
+  roles:
+    - roadmapper_platform
+    - roadmapper_operator_config
+  tasks:
+    - name: Show the selected profile
+      ansible.builtin.debug:
+        msg: >-
+          Ubuntu {{ ansible_facts.distribution_version }} ({{ roadmapper_operator.host_mode }} host).
+          {% if roadmapper_operator.host_mode == 'dedicated' %}
+          PostgreSQL {{ roadmapper_postgresql_major }} is the platform default.
+          {% else %}
+          Installation probes the configured PostgreSQL socket and port for major 16 or 18.
+          {% endif %}

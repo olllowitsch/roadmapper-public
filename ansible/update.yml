@@ -1,0 +1,23 @@
+---
+- name: Update the reserved local Roadmapper installation
+  hosts: localhost
+  become: false
+  gather_facts: false
+  roles:
+    - roadmapper_platform
+  tasks:
+    - name: Preflight, quiesce, back up, activate and verify the selected Roadmapper release
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/roles/roadmapper_install/files/update.py"
+          - "{{ playbook_dir | dirname }}"
+          - "{{ lookup('ansible.builtin.env', 'ROADMAP_UPDATE_SOURCE') }}"
+          - "{{ '--check' if ansible_check_mode else lookup('ansible.builtin.env', 'ROADMAP_UPDATE_MODE') }}"
+      check_mode: false
+      register: roadmapper_update
+      changed_when: "'changed' in roadmapper_update.stdout_lines"
+
+    - name: Report verified release and update status
+      ansible.builtin.debug:
+        var: roadmapper_update.stdout_lines

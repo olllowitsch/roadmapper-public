@@ -1,0 +1,26 @@
+---
+# Copy outside the archive. Replace the example origin before installation.
+host_mode: shared
+origin: https://roadmapper.example.invalid:18443
+web_port: 8081
+postgresql:
+  socket: /run/postgresql
+  port: 5432
+  # major: 18  # Optional shared-host expectation, confirmed on the selected endpoint.
+# local_agent: isolated  # Shared host with existing remote roadmapper-agent.service.
+# dedicated only, explicitly allows missing Ubuntu packages and starting the selected cluster
+install_packages: false
+tls:
+  # external, nginx_existing or nginx_private (dedicated only)
+  mode: external
+  # ca_file: /absolute/path/to/trusted-ca.pem
+  # For nginx_existing or nginx_private:
+  # The HTTPS port comes from origin. Shared nginx_existing requires a free separate port.
+  # listen: 127.0.0.1
+  # For nginx_private use root-controlled paths visible to the proxy unit,
+  # e.g. /etc/roadmapper-install-tls; its root-owned key must have mode 0600.
+  # certificate: /absolute/path/to/fullchain.pem
+  # key: /absolute/path/to/key.pem
+# First provision only, regular root-owned file, mode 0600:
+# password_file: /absolute/path/to/operator-password
+# min_password_bytes: 1

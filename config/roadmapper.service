@@ -1,0 +1,25 @@
+[Unit]
+Description=Roadmapper Web
+After=postgresql.service network.target
+
+[Service]
+Type=exec
+User=roadmapper-web
+Group=roadmapper-web
+EnvironmentFile=/etc/roadmapper/database.env
+WorkingDirectory=/opt/roadmapper/current
+ExecStart=@NODE@ /opt/roadmapper/current/dist/server.js
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/roadmapper/state
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

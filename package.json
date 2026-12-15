@@ -1,0 +1,33 @@
+{
+  "name": "brosoft-roadmapper",
+  "version": "1.0.0-m90.40.r1.agent-management.rc1",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": "24.x",
+    "npm": "11.x"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.cjs",
+    "prestage": "npm run build",
+    "stage": "node scripts/stage.cjs",
+    "package:install": "bash scripts/package-install.sh",
+    "package:update": "bash scripts/package-install.sh --update",
+    "migrate": "node dist/migrate.js",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "@brosoft/ui": "file:vendor/brosoft-ui/brosoft-ui-0.1.0.tgz",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
+    "pg": "8.23.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@types/node": "24.19.4",
+    "@types/pg": "8.23.1",
+    "typescript": "5.9.3"
+  }
+}

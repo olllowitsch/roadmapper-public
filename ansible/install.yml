@@ -1,0 +1,9 @@
+---
+- name: Install Roadmapper locally from the transferred release
+  hosts: localhost
+  become: false
+  gather_facts: false
+  roles:
+    - roadmapper_platform
+    - roadmapper_operator_config
+    - roadmapper_install

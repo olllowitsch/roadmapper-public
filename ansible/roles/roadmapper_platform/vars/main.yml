@@ -1,0 +1,4 @@
+---
+roadmapper_postgresql_by_ubuntu_version:
+  "24.04": 16
+  "26.04": 18

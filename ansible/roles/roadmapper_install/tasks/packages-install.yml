@@ -1,0 +1,89 @@
+---
+- name: Record that this installer is provisioning the native Nginx package for the private proxy
+  ansible.builtin.copy:
+    content: "dedicated proxy\n"
+    dest: "{{ rm_config }}/nginx-package-owned"
+    owner: root
+    group: root
+    mode: "0600"
+  when: "'nginx' in rm_missing"
+
+- name: Install missing Ubuntu packages without package-triggered service starts
+  ansible.builtin.apt:
+    name: "{{ rm_pinned_packages }}"
+    state: present
+    install_recommends: false
+    update_cache: false
+    force_apt_get: true
+    fail_on_autoremove: true
+    policy_rc_d: 101
+    auto_install_module_deps: false
+  when: rm_missing | length > 0
+
+- name: Check if the native Nginx service was introduced by this installer
+  ansible.builtin.stat:
+    path: "{{ rm_config }}/nginx-package-owned"
+  register: rm_owned_nginx
+  when: rm_settings.proxy == 'nginx_private'
+
+- name: Disable the unused native Nginx unit installed for the private proxy
+  ansible.builtin.systemd_service:
+    name: nginx.service
+    enabled: false
+  when: rm_settings.proxy == 'nginx_private' and rm_owned_nginx.stat.exists
+
+- name: Check the chosen PostgreSQL socket
+  ansible.builtin.command:
+    argv: [runuser, -u, postgres, "--", "{{ rm_pg_bin }}/pg_isready", -q, -d, postgres, -U, postgres,
+           -h, "{{ rm_settings.socket }}", -p, "{{ rm_settings.pg_port | string }}"]
+  register: rm_pg_ready
+  changed_when: false
+  failed_when: rm_pg_ready.rc not in [0, 1, 2]
+  when: rm_settings.install_packages
+
+- name: Start the prepared Ubuntu default cluster only with dedicated-host authorization
+  when: rm_settings.install_packages and rm_pg_ready.rc != 0
+  block:
+    - name: Require the stock endpoint before starting a cluster
+      ansible.builtin.assert:
+        that:
+          - rm_settings.socket in ['/run/postgresql', '/var/run/postgresql']
+          - rm_settings.pg_port == 5432
+        fail_msg: Start the explicitly selected PostgreSQL cluster before running the installer.
+
+    - name: Identify PostgreSQL clusters before starting the named default
+      ansible.builtin.command:
+        argv: [pg_lsclusters, --no-header]
+      register: rm_clusters
+      changed_when: false
+
+    - name: Require an existing stock cluster with the selected major and port
+      ansible.builtin.assert:
+        that:
+          - rm_clusters.stdout is search('(?m)^' ~ roadmapper_postgresql_major ~ '\\s+main\\s+5432\\s+down\\s+')
+        fail_msg: Prepare the PostgreSQL cluster and start it on the configured Unix socket.
+
+    - name: Start only the Ubuntu default cluster matching the selected major
+      ansible.builtin.systemd_service:
+        name: "postgresql@{{ roadmapper_postgresql_major }}-main.service"
+        state: started
+
+- name: Require the chosen local PostgreSQL endpoint to be ready
+  ansible.builtin.command:
+    argv: [runuser, -u, postgres, "--", "{{ rm_pg_bin }}/pg_isready", -q, -d, postgres, -U, postgres,
+           -h, "{{ rm_settings.socket }}", -p, "{{ rm_settings.pg_port | string }}"]
+  changed_when: false
+
+- name: Verify the configured TLS inputs if OpenSSL had to be installed
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/host.py", tls]
+    stdin: "{{ rm_settings | to_json }}"
+  changed_when: false
+  when: "'openssl' in rm_missing"
+
+- name: Check PostgreSQL after explicitly authorized package or cluster provisioning
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/database.py", preflight]
+    stdin: "{{ rm_settings | to_json }}"
+  changed_when: false
+  when: rm_settings.install_packages

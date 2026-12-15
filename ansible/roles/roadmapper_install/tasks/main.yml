@@ -1,0 +1,76 @@
+---
+- name: Check that the release payload is present
+  ansible.builtin.stat:
+    path: "{{ rm_payload }}"
+    checksum_algorithm: sha256
+  register: rm_archive
+
+- name: Require an extracted installation archive and root for installation
+  ansible.builtin.assert:
+    that:
+      - rm_archive.stat.isreg | default(false)
+      - (rm_archive.stat.checksum ~ '  ./payload.tar.gz') in
+        (lookup('ansible.builtin.file', roadmapper_release_root ~ '/SHA256SUMS').splitlines())
+      - ansible_check_mode or lookup('ansible.builtin.pipe', 'id -u') == '0'
+    fail_msg: Use the verified installation archive and ansible/install-local.sh as root.
+
+- name: Validate operator settings and installation identity (read only)
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ rm_helper }}/host.py"
+      - validate
+      - "{{ roadmapper_release_root }}"
+    stdin: "{{ roadmapper_operator | combine({'pg_major': roadmapper_postgresql_major, 'payload_sha256': rm_archive.stat.checksum}) | to_json }}"
+  register: rm_validated
+  check_mode: false
+  changed_when: false
+
+- name: Set validated installation settings
+  ansible.builtin.set_fact:
+    rm_settings: "{{ rm_validated.stdout | from_json }}"
+
+- name: Probe the selected shared-host PostgreSQL server and check for collisions
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/database.py", select-shared]
+    stdin: "{{ rm_settings | to_json }}"
+  register: rm_shared_pg
+  changed_when: false
+  when: not ansible_check_mode and rm_settings.host_mode == 'shared'
+
+- name: Use the detected PostgreSQL version and cluster identity
+  ansible.builtin.set_fact:
+    rm_settings: "{{ rm_settings | combine(rm_shared_pg.stdout | from_json) }}"
+  when: not ansible_check_mode and rm_settings.host_mode == 'shared'
+
+- name: Check required packages and plan any explicitly authorized additions
+  ansible.builtin.include_tasks: packages.yml
+  when: not ansible_check_mode
+
+- name: Verify the configured TLS certificate, key and trust before reservation
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/host.py", tls]
+    stdin: "{{ rm_settings | to_json }}"
+  changed_when: false
+  when: not ansible_check_mode and 'openssl' not in rm_missing
+
+- name: Check if the selected dedicated cluster already accepts connections
+  ansible.builtin.command:
+    argv: [runuser, -u, postgres, "--", "{{ rm_pg_bin }}/pg_isready", -q, -d, postgres, -U, postgres,
+           -h, "{{ rm_settings.socket }}", -p, "{{ rm_settings.pg_port | string }}"]
+  register: rm_prepared_pg
+  changed_when: false
+  failed_when: rm_prepared_pg.rc not in [0, 1, 2]
+  when: not ansible_check_mode and rm_settings.install_packages and not rm_bootstrap_pg
+
+- name: Check the prepared dedicated PostgreSQL server before reservation
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/database.py", preflight]
+    stdin: "{{ rm_settings | to_json }}"
+  changed_when: false
+  when: not ansible_check_mode and rm_settings.host_mode == 'dedicated' and
+        (not rm_settings.install_packages or (rm_prepared_pg.rc | default(1)) == 0)
+
+- name: Install the validated release
+  ansible.builtin.import_tasks: install.yml
+  when: not ansible_check_mode

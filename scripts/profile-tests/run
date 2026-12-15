@@ -1,0 +1,87 @@
+#!/bin/bash
+set -euo pipefail
+
+fail() { printf 'Isolated test runner: %s\n' "$*" >&2; exit 1; }
+[[ $EUID != 0 ]] || fail 'an unprivileged user is required'
+[[ -x /usr/bin/setpriv ]] || fail 'setpriv is required to set no-new-privileges'
+[[ -x /usr/bin/bwrap && ! -u /usr/bin/bwrap ]] || fail 'non-setuid bubblewrap is required'
+[[ -x /usr/bin/node && -x /usr/bin/npm ]] || fail 'system Node.js and npm are required'
+[[ $# == 2 || $# == 4 ]] || fail 'usage: run self-test|project|managed BROWSER_TOOLS_OR_DASH [SOURCE_EXPORT NPM_CACHE]'
+mode=$1
+case "$mode:$#" in
+  self-test:2|project:4|managed:4) ;;
+  *) fail 'unsupported test mode or arguments' ;;
+esac
+
+# Inputs are operator-prepared, inert directories. Reject special files,
+# symlinks and boundary-crossing mounts before passing input to the sandbox.
+input() {
+  local canonical unsafe
+  canonical=$(/usr/bin/realpath -e -- "$1") || fail 'input path does not exist'
+  [[ $1 == "$canonical" && -d $canonical && $canonical != / ]] ||
+    fail 'use a canonical absolute input directory'
+  unsafe=$(/usr/bin/find "$canonical" -xdev ! -type d ! -type f -print -quit) ||
+    fail 'could not inspect test input'
+  [[ -z $unsafe ]] || fail 'test input contains a link or special file'
+  # Compare device boundaries as well as bind mounts on the same filesystem.
+  /usr/bin/awk -v prefix="$canonical/" '
+    { path=$5; gsub(/\\040/, " ", path); gsub(/\\011/, "\t", path); gsub(/\\012/, "\n", path); gsub(/\\134/, "\\", path) }
+    index(path, prefix) == 1 { exit 1 }
+  ' /proc/self/mountinfo || fail 'test input contains a nested mount'
+}
+
+mounts=()
+browser=no
+if [[ $2 != - ]]; then
+  [[ $2 == /* && $2 != *$'\n'* && $2 != *'\'* ]] || fail 'invalid browser tools path'
+  [[ -f $2/chromium && ! -L $2/chromium && -x $2/chromium ]] || fail 'Chromium executable unavailable'
+  input "$2/locales"
+  input "$2/node_modules/playwright-core"
+  mounts+=(--ro-bind "$2/chromium" /browser/chromium
+    --ro-bind "$2/locales" /browser/locales
+    --ro-bind "$2/node_modules/playwright-core" /browser/playwright-core)
+  browser=yes
+fi
+if [[ $mode != self-test ]]; then
+  for path in "$3" "$4"; do
+    [[ $path == /* && $path != *$'\n'* && $path != *'\'* ]] || fail 'invalid input path'
+    input "$path"
+  done
+  [[ -f $3/package.json && -f $3/package-lock.json && ! -e $3/.git &&
+     ! -e $3/.npmrc && ! -e $3/node_modules && -d $4/_cacache ]] ||
+    fail 'provide a clean npm source export and a dedicated npm cache'
+  mounts+=(--ro-bind "$3" /input/source --ro-bind "$4/_cacache" /input/cache)
+fi
+
+if [[ $mode == managed ]]; then
+  [[ -f $3/roadmapper-test.cjs ]] || fail 'fixed test entry unavailable'
+  ulimit -c 0
+  ulimit -n 256
+  ulimit -f 131072
+  ulimit -t 235
+  ulimit -u 512
+fi
+host_namespaces=()
+for namespace in user pid mnt net ipc uts; do
+  host_namespaces+=("$(/usr/bin/readlink "/proc/self/ns/$namespace")")
+done
+
+fixture=$(/usr/bin/realpath -e -- "${BASH_SOURCE[0]%/*}/fixture.cjs")
+uid=$(/usr/bin/id -u)
+gid=$(/usr/bin/id -g)
+printf 'Runner: %s, private namespaces and loopback, PostgreSQL 16, Chromium=%s\n' "$mode" "$browser"
+# No service files, host homes, agent spool, or host sockets enter the sandbox.
+# The timeout and PID namespace also bound the lifetime of fixture descendants.
+/usr/bin/timeout --kill-after=5s 240s /usr/bin/setpriv --no-new-privs /usr/bin/bwrap \
+  --unshare-all --unshare-user --unshare-net --unshare-pid --die-with-parent --new-session --cap-drop ALL \
+  --clearenv --setenv PATH /usr/bin:/bin --setenv HOME /scratch/home \
+  --setenv TMPDIR /scratch/tmp --setenv LANG C.UTF-8 \
+  --ro-bind /usr/bin /usr/bin --ro-bind /usr/lib /usr/lib --ro-bind /usr/share /usr/share \
+  --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+  --ro-bind /usr/lib64 /usr/lib64 --proc /proc --dev /dev \
+  --size 2147483648 --tmpfs /scratch --symlink /scratch/tmp /tmp \
+  --file 3 /etc/passwd --file 4 /etc/group \
+  --ro-bind "$fixture" /fixture.cjs "${mounts[@]}" \
+  --remount-ro / --chdir /scratch -- /usr/bin/node /fixture.cjs "$mode" "$browser" "${host_namespaces[@]}" </dev/null \
+  3< <(printf 'profile-test:x:%s:%s:Profile test:/scratch/home:/bin/bash\n' "$uid" "$gid") \
+  4< <(printf 'profile-test:x:%s:\n' "$gid")

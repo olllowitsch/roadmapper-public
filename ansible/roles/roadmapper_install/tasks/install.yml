@@ -1,0 +1,216 @@
+---
+- name: Reserve the Roadmapper installation
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/host.py", claim]
+    stdin: "{{ rm_settings | to_json }}"
+  register: rm_claim
+  changed_when: rm_claim.stdout == 'changed'
+
+- name: Prepare explicitly selected Ubuntu prerequisites
+  ansible.builtin.import_tasks: packages-install.yml
+
+- name: Create the two unprivileged service groups
+  ansible.builtin.group:
+    name: "{{ item }}"
+    system: true
+  loop: [roadmapper-web, "{{ rm_agent_account }}"]
+
+- name: Create the two unprivileged service users
+  ansible.builtin.user:
+    name: "{{ item }}"
+    group: "{{ item }}"
+    shell: /usr/sbin/nologin
+    home: /nonexistent
+    create_home: false
+    system: true
+  loop: [roadmapper-web, "{{ rm_agent_account }}"]
+
+- name: Create private installation and runtime directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner | default('root') }}"
+    group: "{{ item.owner | default('root') }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ rm_prefix }}", mode: "0755"}
+    - {path: "{{ rm_state }}", mode: "0755"}
+    - {path: "{{ rm_state }}/state", owner: roadmapper-web, mode: "0700"}
+    - {path: "{{ rm_agent }}", mode: "0755"}
+    - {path: "{{ rm_agent }}/spool", owner: "{{ rm_agent_account }}", mode: "0700"}
+    - {path: "{{ rm_agent }}/workspaces", owner: "{{ rm_agent_account }}", mode: "0700"}
+    - {path: "{{ rm_agent }}/workspaces/local", owner: "{{ rm_agent_account }}", mode: "0700"}
+
+- name: Publish the verified immutable release
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/host.py", release, "{{ rm_payload }}"]
+    stdin: "{{ rm_settings | to_json }}"
+  register: rm_publish
+  changed_when: rm_publish.stdout == 'changed'
+
+- name: Prepare and verify PostgreSQL schema, roles, operator login and agent registration
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/database.py"]
+    stdin: "{{ rm_settings | to_json }}"
+  register: rm_database
+  changed_when: rm_database.stdout == 'changed'
+
+- name: Set Roadmapper configuration and access rights
+  ansible.builtin.import_tasks: configuration.yml
+
+- name: Check release and runtime paths as the effective service users
+  ansible.builtin.command:
+    argv: [runuser, -u, "{{ item.user }}", "--", test, "{{ item.test }}", "{{ item.path }}"]
+  loop:
+    - {user: roadmapper-web, test: "-x", path: "{{ rm_release }}/bin/node"}
+    - {user: roadmapper-web, test: "-x", path: "{{ rm_release }}"}
+    - {user: roadmapper-web, test: "-r", path: "{{ rm_release }}/dist/server.js"}
+    - {user: roadmapper-web, test: "-r", path: "{{ rm_release }}/node_modules/pg/package.json"}
+    - {user: roadmapper-web, test: "-r", path: "{{ rm_release }}/release-build.json"}
+    - {user: roadmapper-web, test: "-r", path: "{{ rm_release }}/downloads"}
+    - {user: roadmapper-web, test: "-w", path: "{{ rm_state }}/state"}
+    - {user: roadmapper-web, test: "-x", path: "{{ rm_state }}/state"}
+    - {user: roadmapper-web, test: "-x", path: "{{ rm_settings.socket }}"}
+    - {user: "{{ rm_agent_account }}", test: "-x", path: "{{ rm_release }}/bin/roadmapper-agent"}
+    - {user: "{{ rm_agent_account }}", test: "-r", path: "{{ rm_config }}/agent.json"}
+    - {user: "{{ rm_agent_account }}", test: "-w", path: "{{ rm_agent }}/spool"}
+    - {user: "{{ rm_agent_account }}", test: "-x", path: "{{ rm_agent }}/spool"}
+    - {user: "{{ rm_agent_account }}", test: "-w", path: "{{ rm_agent }}/workspaces/local"}
+    - {user: "{{ rm_agent_account }}", test: "-x", path: "{{ rm_agent }}/workspaces/local"}
+    - {user: "{{ rm_agent_account }}", test: "-r", path: "{{ rm_config }}/agent-ca.pem", optional_ca: true}
+  when: not (item.optional_ca | default(false)) or (rm_settings.ca_file | length > 0)
+  changed_when: false
+
+- name: Check that service users cannot list or read private installation configuration
+  ansible.builtin.command:
+    argv: [runuser, -u, "{{ item.user | default(rm_agent_account) }}", "--", test, "!", "{{ item.test | default('-r') }}", "{{ item.path }}"]
+  loop:
+    - {path: "{{ rm_config }}"}
+    - {path: "{{ rm_config }}", test: "-w"}
+    - {path: "{{ rm_config }}/agent-token"}
+    - {path: "{{ rm_config }}/agent-id"}
+    - {path: "{{ rm_config }}/database-id"}
+    - {path: "{{ rm_config }}/database.env"}
+    - {path: "{{ rm_config }}/install.json"}
+    - {path: "{{ rm_config }}", user: roadmapper-web, test: "-x"}
+  changed_when: false
+
+- name: Install the Roadmapper web unit using the bundled runtime
+  ansible.builtin.copy:
+    content: "{{ lookup('ansible.builtin.file', rm_release ~ '/config/roadmapper.service', rstrip=false) | replace('@NODE@', rm_release ~ '/bin/node') }}"
+    dest: "{{ rm_units }}/roadmapper.service"
+    owner: root
+    group: root
+    mode: "0644"
+  register: rm_web_unit
+
+- name: Install the local Roadmapper agent unit
+  ansible.builtin.template:
+    src: roadmapper-agent.service.j2
+    dest: "{{ rm_units }}/{{ rm_agent_unit_name }}"
+    owner: root
+    group: root
+    mode: "0644"
+  register: rm_agent_unit
+
+- name: Install the dedicated Roadmapper proxy unit
+  ansible.builtin.copy:
+    src: "{{ rm_release }}/config/roadmapper-proxy.service"
+    dest: "{{ rm_units }}/roadmapper-proxy.service"
+    owner: root
+    group: root
+    mode: "0644"
+  register: rm_proxy_unit
+  when: rm_settings.proxy == 'nginx_private'
+
+- name: Verify the Roadmapper units and executable paths
+  ansible.builtin.command:
+    argv: "{{ ['systemd-analyze', '--man=no', 'verify', rm_units + '/roadmapper.service', rm_units + '/' + rm_agent_unit_name]
+              + ([rm_units + '/roadmapper-proxy.service'] if rm_settings.proxy == 'nginx_private' else []) }}"
+  changed_when: false
+
+- name: Read systemd unit state before activation
+  ansible.builtin.command:
+    argv: [systemctl, show, "--property=NeedDaemonReload", "{{ item }}"]
+  loop: "{{ ['roadmapper.service', rm_agent_unit_name] + (['roadmapper-proxy.service'] if rm_settings.proxy == 'nginx_private' else []) }}"
+  register: rm_reload
+  changed_when: false
+
+- name: Reload systemd when the Roadmapper unit definitions need it
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: rm_web_unit.changed or rm_agent_unit.changed or rm_proxy_unit.changed or
+        ('NeedDaemonReload=yes' in (rm_reload.results | map(attribute='stdout') | list))
+  changed_when: true
+
+- name: Verify the effective systemd users and release executables before activation
+  ansible.builtin.command:
+    argv: [systemctl, show, "--property=User", "--property=Group", "--property=ExecStart", "{{ item.name }}"]
+  loop:
+    - {name: roadmapper.service, user: roadmapper-web, binary: node}
+    - {name: "{{ rm_agent_unit_name }}", user: "{{ rm_agent_account }}", binary: roadmapper-agent}
+  register: rm_effective_unit
+  changed_when: false
+  failed_when: rm_effective_unit.rc != 0 or ('User=' ~ item.user) not in rm_effective_unit.stdout_lines or
+               ('Group=' ~ item.user) not in rm_effective_unit.stdout_lines or
+               ('path=' ~ rm_release ~ '/bin/' ~ item.binary ~ ' ') not in rm_effective_unit.stdout
+
+- name: Enable the loopback web service
+  ansible.builtin.systemd_service:
+    name: roadmapper.service
+    enabled: true
+    state: "{{ 'restarted' if rm_web_unit.changed or rm_env.changed else 'started' }}"
+
+- name: Check that the Roadmapper loopback web service answers
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ rm_settings.web_port }}/login"
+    status_code: 200
+    use_proxy: false
+    use_netrc: false
+    follow_redirects: none
+    timeout: 2
+  register: rm_web_ready
+  retries: 15
+  delay: 1
+  until: rm_web_ready.status | default(0) == 200
+
+- name: Enable the dedicated Roadmapper proxy
+  ansible.builtin.systemd_service:
+    name: roadmapper-proxy.service
+    enabled: true
+    state: "{{ 'restarted' if rm_proxy_unit.changed or rm_private_nginx.changed or rm_site.changed else 'started' }}"
+  when: rm_settings.proxy == 'nginx_private'
+
+- name: Publish only the Roadmapper site and reload existing Nginx when needed
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/host.py", nginx]
+    stdin: "{{ rm_settings | to_json }}"
+  register: rm_nginx
+  changed_when: rm_nginx.stdout == 'changed'
+  when: rm_settings.proxy == 'nginx_existing'
+
+- name: Verify HTTPS identity and trust from the local agent user
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/host.py", https]
+    stdin: "{{ rm_settings | to_json }}"
+  register: rm_https
+  retries: 15
+  delay: 1
+  until: rm_https.rc == 0
+  changed_when: false
+
+- name: Enable the registered local agent
+  ansible.builtin.systemd_service:
+    name: "{{ rm_agent_unit_name }}"
+    enabled: true
+    state: "{{ 'restarted' if rm_agent_unit.changed or rm_ca.changed else 'started' }}"
+
+- name: Verify a recent authenticated local agent heartbeat
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/database.py", heartbeat]
+    stdin: "{{ rm_settings | to_json }}"
+  register: rm_heartbeat
+  retries: 20
+  delay: 1
+  until: rm_heartbeat.rc == 0
+  changed_when: false

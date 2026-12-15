@@ -1,0 +1,44 @@
+---
+- name: Run Roadmapper recovery maintenance on the selected local host
+  hosts: localhost
+  become: false
+  gather_facts: false
+  tasks:
+    - name: Validate operation arguments
+      ansible.builtin.assert:
+        that:
+          - roadmapper_recovery_argv is defined
+          - roadmapper_recovery_argv is sequence
+          - roadmapper_recovery_argv is not string
+          - roadmapper_recovery_argv | length > 0
+          - roadmapper_recovery_argv[0] in ['backup', 'restore', 'activate', 'rollback', 'retention']
+          - roadmapper_recovery_argv | select('string') | list | length == roadmapper_recovery_argv | length
+
+    - name: Parse check-mode arguments without host checks
+      ansible.builtin.command:
+        argv: "{{ [playbook_dir + '/recovery-local.sh', '--check-only'] + roadmapper_recovery_argv }}"
+        expand_argument_vars: false
+      check_mode: false
+      when: ansible_check_mode
+      changed_when: false
+      register: roadmapper_recovery_check
+
+    - name: Report check-mode argument validation
+      ansible.builtin.debug:
+        var: roadmapper_recovery_check.stdout_lines
+      when: ansible_check_mode
+
+    - name: Run the local recovery helper
+      ansible.builtin.command:
+        argv: "{{ [playbook_dir + '/recovery-local.sh'] + roadmapper_recovery_argv }}"
+        expand_argument_vars: false
+      when: not ansible_check_mode
+      register: roadmapper_recovery
+      changed_when: >-
+        roadmapper_recovery.stdout_lines | select('match', '^(Verified backup|Restore verified offline|Restored release verified|Rollback verified|Removed )')
+        | list | length > 0
+
+    - name: Report the recovery result
+      ansible.builtin.debug:
+        var: roadmapper_recovery.stdout_lines
+      when: not ansible_check_mode

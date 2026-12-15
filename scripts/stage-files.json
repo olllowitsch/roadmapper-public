@@ -1,0 +1,16 @@
+[
+  "scripts/roadmap-import.cjs",
+  "scripts/update-spool.py",
+  "scripts/backup.sh",
+  "scripts/restore.sh",
+  "scripts/backup_restore.py",
+  "scripts/backup_common.py",
+  "scripts/backup_database.py",
+  "scripts/retention.sh",
+  "scripts/backup_retention.py",
+  "scripts/profile-tests/run",
+  "scripts/profile-tests/fixture.cjs",
+  "docs/ANSIBLE-M50.60.md",
+  "docs/ANSIBLE-M50.20.md",
+  "docs/ANSIBLE-M50.30.md"
+]

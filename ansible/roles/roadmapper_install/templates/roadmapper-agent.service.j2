@@ -1,0 +1,25 @@
+[Unit]
+Description=Roadmapper local Agent
+Wants=roadmapper.service network-online.target
+After=roadmapper.service network-online.target
+
+[Service]
+Type=exec
+User={{ rm_agent_account }}
+Group={{ rm_agent_account }}
+LoadCredential=agent-token:{{ rm_config }}/agent-token
+ExecStart={{ rm_release }}/bin/roadmapper-agent -config {{ rm_config }}/agent.json
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths={{ rm_agent }}
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

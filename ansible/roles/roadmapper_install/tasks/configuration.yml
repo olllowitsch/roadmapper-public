@@ -1,0 +1,57 @@
+---
+- name: Install the public trust bundle for the local agent
+  ansible.builtin.copy:
+    src: "{{ rm_settings.ca_file }}"
+    dest: "{{ rm_config }}/agent-ca.pem"
+    owner: root
+    group: "{{ rm_agent_account }}"
+    mode: "0640"
+  register: rm_ca
+  when: rm_settings.ca_file | length > 0
+
+- name: Set the Roadmapper web service environment
+  ansible.builtin.template:
+    src: database.env.j2
+    dest: "{{ rm_config }}/database.env"
+    owner: root
+    group: root
+    mode: "0600"
+  register: rm_env
+
+- name: Install the site definition for the chosen managed Nginx
+  ansible.builtin.template:
+    src: site.conf.j2
+    dest: "{{ rm_config }}/site.conf"
+    owner: root
+    group: root
+    mode: "0600"
+  register: rm_site
+  when: rm_settings.proxy != 'external'
+
+- name: Configure the dedicated Roadmapper Nginx instance
+  ansible.builtin.template:
+    src: nginx.conf.j2
+    dest: "{{ rm_config }}/nginx.conf"
+    owner: root
+    group: root
+    mode: "0600"
+  register: rm_private_nginx
+  when: rm_settings.proxy == 'nginx_private'
+
+- name: Allow the local agent to read the verified agent configuration
+  ansible.builtin.file:
+    path: "{{ rm_config }}/agent.json"
+    state: file
+    follow: false
+    owner: root
+    group: "{{ rm_agent_account }}"
+    mode: "0640"
+
+- name: Allow the local agent to traverse the installation configuration directory
+  ansible.builtin.file:
+    path: "{{ rm_config }}"
+    state: directory
+    follow: false
+    owner: root
+    group: "{{ rm_agent_account }}"
+    mode: "0710"

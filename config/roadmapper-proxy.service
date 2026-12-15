@@ -1,0 +1,22 @@
+[Unit]
+Description=Roadmapper HTTPS Proxy
+Requires=roadmapper.service
+After=roadmapper.service network.target
+
+[Service]
+Type=exec
+RuntimeDirectory=roadmapper-proxy
+ExecStartPre=/usr/sbin/nginx -t -e stderr -p /run/roadmapper-proxy/ -c /etc/roadmapper/nginx.conf
+ExecStart=/usr/sbin/nginx -e stderr -p /run/roadmapper-proxy/ -c /etc/roadmapper/nginx.conf -g 'daemon off;'
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+KillSignal=SIGQUIT
+
+[Install]
+WantedBy=multi-user.target
