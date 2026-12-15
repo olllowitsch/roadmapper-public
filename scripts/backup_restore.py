@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from backup_common import (
     AGENT, AGENT_CONFIG, CONFIG, ENV, FORMAT, RELEASES, ROOTS, SERVICES, SPOOL, STATE,
-    UNITS, UUID, WEB, WORKSPACES, Refused, check_installed_tree, command, digest,
+    UNITS, UUID, WEB, WORKSPACES, Refused, backup_destination, check_backup_alias, check_installed_tree, command, digest,
     occupied, output, path_in_tree, private_directory, read_json, regular, require,
     safe_directory, scan_tree, sync_fs, tree_archive, unpack_tree, write_json,
 )
@@ -471,7 +471,7 @@ def load_archive(path, expected, private):
     return manifest
 
 
-def external_directory(target):
+def retention_directory(target):
     private_directory(target)
     mount = output("findmnt", "--noheadings", "--output", "FSTYPE", "--target", target)
     require(mount not in ("", "tmpfs", "ramfs") and target.stat().st_dev != Path("/").stat().st_dev and
@@ -487,7 +487,7 @@ def require_no_pending_installation():
 
 def backup(args, private, major, os_id, log):
     target = args.destination
-    external_directory(target)
+    backup_destination(target, ROOTS)
     require_no_pending_installation()
     users = account_inventory()
     for root in ROOTS:
@@ -542,6 +542,7 @@ def backup(args, private, major, os_id, log):
             regular(SPOOL / ".lock")
             source.enter_context(lock(SPOOL / ".lock"))
             entries = scan_tree(users)
+            check_backup_alias(target, entries)
             db_inventory = db.inventory(agent_id, token_hash)
             db.verify_pending()
             git_state = git_inventory(db_inventory, writable, entries)
@@ -569,7 +570,7 @@ def backup(args, private, major, os_id, log):
             archive_parts(private, staging_path, manifest)
             check_published(staging_path, manifest)
             sha = digest(staging_path)
-            os.link(staging_path, final)  # Atomic no-replace publication on the external filesystem.
+            os.link(staging_path, final)  # Atomic no-replace publication on the destination filesystem.
             sync_fs(target)
         backup_status(manifest)
         print(f"Published {final}\nSHA-256 {sha}")
@@ -695,7 +696,7 @@ def main():
     parser = argparse.ArgumentParser()
     modes = parser.add_subparsers(dest="mode", required=True)
     save = modes.add_parser("backup", help="Capture the regular single-host installation")
-    save.add_argument("--destination", required=True, type=Path, help="Root-private directory on a mounted external filesystem")
+    save.add_argument("--destination", required=True, type=Path, help="Root-private directory outside the installation on durable storage")
     save.add_argument("--retention-managed", action="store_true", help="Allow explicit retention runs to expire this archive")
     retention = modes.add_parser("retention", help="Check or apply external full-backup retention")
     retention.add_argument("--destination", required=True, type=Path)
@@ -720,9 +721,9 @@ def main():
             require_no_pending_installation()
             safe_directory(WEB)
             with lock(WEB, os.O_DIRECTORY):
-                external_directory(args.destination)
+                retention_directory(args.destination)
                 agent, _ = identity()
-                expire(args.destination, args.days, args.apply, agent, external_directory)
+                expire(args.destination, args.days, args.apply, agent, retention_directory)
         return
     os_id, major = os_version()
     with ExitStack() as stack:

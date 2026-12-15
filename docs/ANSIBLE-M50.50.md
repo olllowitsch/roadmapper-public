@@ -8,10 +8,11 @@ Mit dem geprüften Launcher recovery ausführen und ins ausgegebene Verzeichnis 
 
 ## Standalone-Sicherung
 
-Im Wartungsfenster Adminzugriffe, direkte DB-Schreiber, Automationen und Bearbeitung der lokalen Repositories aussetzen. Sicherungsziel ist ein bestehendes root-eigenes Verzeichnis mit Modus 0700 auf einem unabhängigen dauerhaften Dateisystem. Die Sicherung enthält private Daten einschließlich lokal gespeicherter Agent- und gegebenenfalls Codex-Zugangsdaten. Das Sicherungsmedium und der Transport benötigen Zugriffsschutz und Verschlüsselung durch den Betreiber.
+Im Wartungsfenster Adminzugriffe, direkte DB-Schreiber, Automationen und Bearbeitung der lokalen Repositories aussetzen. Das autorisierte Ziel muss dauerhaft, kanonisch und root-eigen (0700) sein, mit root-kontrollierten Eltern und ohne Überschneidung mit den Quellbäumen. Lokale Backups auf demselben Dateisystem sind ohne Rückfrage zulässig, auch automatisiert. Bei Verlust dieses Dateisystems können auch lokale Sicherungen verloren gehen. Die Warnung auf stderr blockiert den Lauf nicht. Eine unabhängige Kopie wird empfohlen. Ein anderer Mount oder Netzspeicher garantiert keine physische Trennung. Bei vorgesehenem Fremdmedium vor jedem Lauf dessen Einbindung prüfen. Die separate Retention verlangt weiterhin ein vom Root-Dateisystem verschiedenes dauerhaftes Dateisystem. Die Sicherung enthält private Daten einschließlich lokal gespeicherter Agent- und gegebenenfalls Codex-Zugangsdaten. Das Sicherungsmedium und der Transport benötigen Zugriffsschutz und Verschlüsselung durch den Betreiber.
 
 ```bash
 ansible/recovery-local.sh backup /mnt/roadmapper-backups --tls-scope owned
+# Optional, nur bei separatem Dateisystem
 ansible/recovery-local.sh retention /mnt/roadmapper-backups 30
 ```
 

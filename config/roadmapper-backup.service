@@ -1,5 +1,5 @@
 [Unit]
-Description=Roadmapper full backup to the configured external filesystem
+Description=Roadmapper full backup to the configured private directory
 After=postgresql.service
 
 [Service]

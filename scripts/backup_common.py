@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 import subprocess
+import sys
 import tarfile
 
 WEB = Path("/opt/roadmapper")
@@ -67,6 +68,25 @@ def safe_directory(path):
 def private_directory(path):
     safe_directory(path)
     require(path.stat().st_mode & 0o777 == 0o700, "Use a root-private directory with mode 0700.")
+
+
+def backup_destination(path, roots):
+    private_directory(path)
+    require(not any(path.is_relative_to(root) or root.is_relative_to(path) for root in roots),
+            "Backup destination overlaps the installation.")
+    filesystem = output("findmnt", "--first-only", "--noheadings", "--output", "FSTYPE", "--target", path)
+    require(filesystem not in ("", "tmpfs", "ramfs"), "Use a durable backup filesystem.")
+    device = path.stat().st_dev
+    if device == Path("/").stat().st_dev or any(root.stat().st_dev == device for root in roots):
+        print("WARNING: Loss of this filesystem can also destroy local backups. "
+              "Keep an independent copy.", file=sys.stderr)
+
+
+def check_backup_alias(path, entries):
+    # A bind mount can hide containment from lexical path checks.
+    info = path.stat()
+    require(not any(entry[:2] == (info.st_dev, info.st_ino) for entry in entries.values()),
+            "Backup destination overlaps the installation.")
 
 
 def regular(path, limit=None):

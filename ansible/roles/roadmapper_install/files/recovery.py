@@ -50,7 +50,7 @@ def private(path):
     return path
 
 
-def destination(path):
+def retention_destination(path):
     private(path)
     filesystem = archive.output("findmnt", "--noheadings", "--output", "FSTYPE", "--target", path)
     require(filesystem not in ("", "tmpfs", "ramfs") and path.stat().st_dev != Path("/").stat().st_dev,
@@ -388,7 +388,7 @@ class Maintenance(update.Update):
 
     def full_backup(self, args):
         self.load_installed()
-        destination(args.directory)
+        private(args.directory)
         self.target = self.installed
         self.target_build, self.target_version = self.source_build, self.source_version
         self.candidate, self.target_files = self.source, self.source_files
@@ -397,8 +397,7 @@ class Maintenance(update.Update):
         self.idle()
         users = accounts(self.settings)
         layout, verifier, dropins = self.local_layout(args.tls_scope == "owned", args.mcp_verifier)
-        require(not any(args.directory.is_relative_to(root) or root.is_relative_to(args.directory)
-                        for root in (*layout.roots, host.STATE)), "Backup destination overlaps the installation.")
+        archive.backup_destination(args.directory, (*layout.roots, host.STATE))
         database = catalog(self.db)
         require(database[-1] == -1, "The Roadmapper database connection limit is already changed.")
         db_layout(self.db)
@@ -408,6 +407,7 @@ class Maintenance(update.Update):
                 self.record("standalone backup capture")
                 fences = tuple(path for path, _ in self.fences)
                 entries = layout.scan(users, fences)
+                archive.check_backup_alias(args.directory, entries)
                 git = git_state(self.db, self.agent_id, self.account, layout.workspace, entries)
                 contents = table_hashes(self.db, scratch)
                 self.db.dump(scratch / "roadmapper.dump", "--exclude-table-data=public.operator_sessions",
@@ -1102,7 +1102,7 @@ def cli():
         else:
             operation = Maintenance()
             operation.load_installed()
-            retention.expire(args.directory, args.days, args.apply, operation.agent_identity(), destination,
+            retention.expire(args.directory, args.days, args.apply, operation.agent_identity(), retention_destination,
                              inspect_archive=partial(retention.inspect, validate=validate))
 
 

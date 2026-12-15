@@ -42,3 +42,9 @@
       ansible.builtin.debug:
         var: roadmapper_recovery.stdout_lines
       when: not ansible_check_mode
+
+    - name: Report backup storage warnings
+      ansible.builtin.debug:
+        msg: "{{ item }}"
+      loop: "{{ roadmapper_recovery.stderr_lines | default([]) | select('match', '^WARNING: Loss of this filesystem') | list }}"
+      when: not ansible_check_mode and roadmapper_recovery_argv[0] == 'backup'
