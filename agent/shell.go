@@ -28,19 +28,33 @@ func (out *limitedOutput) Write(p []byte) (int, error) {
 }
 
 type jobResult struct {
-	CodexFinishedAt string  `json:"codex_finished_at,omitempty"`
-	OutputCount     *int    `json:"final_sequence,omitempty"`
-	FinishedAt      string  `json:"finished_at"`
-	ExitCode        *int    `json:"exit_code"`
-	Failure         *string `json:"failure"`
-	Stdout          []byte  `json:"stdout"`
-	Stderr          []byte  `json:"stderr"`
-	StdoutTruncated bool    `json:"stdout_truncated"`
-	StderrTruncated bool    `json:"stderr_truncated"`
-	SessionID       string  `json:"session_id,omitempty"`
-	Result          string  `json:"result,omitempty"`
-	Cancelled       bool    `json:"cancelled,omitempty"`
-	LaunchID        string  `json:"launch_id,omitempty"`
+	OllamaPreflight      string              `json:"ollama_preflight,omitempty"`
+	OllamaDetail         string              `json:"ollama_detail,omitempty"`
+	ExecutionPreflight   string              `json:"execution_preflight,omitempty"`
+	ClaudePreflight      string              `json:"claude_preflight,omitempty"`
+	TestPreflight        string              `json:"test_preflight,omitempty"`
+	PackageCommands      []packageCommand    `json:"package_commands,omitempty"`
+	ReviewDiagnostics    []reviewDiagnostic  `json:"review_diagnostics,omitempty"`
+	AdministrativeDetail string              `json:"administrative_detail,omitempty"`
+	StrictReview         *strictReviewReport `json:"strict_review,omitempty"`
+	CodexFinishedAt      string              `json:"codex_finished_at,omitempty"`
+	OutputCount          *int                `json:"final_sequence,omitempty"`
+	FinishedAt           string              `json:"finished_at"`
+	ExitCode             *int                `json:"exit_code"`
+	Failure              *string             `json:"failure"`
+	Stdout               []byte              `json:"stdout"`
+	Stderr               []byte              `json:"stderr"`
+	StdoutTruncated      bool                `json:"stdout_truncated"`
+	StderrTruncated      bool                `json:"stderr_truncated"`
+	Usage                map[string]int64    `json:"usage,omitempty"` // legacy journal
+	UsageEvents          []usageEvent        `json:"usage_events,omitempty"`
+	TurnEvidence         *turnEvidence       `json:"turn_evidence,omitempty"`
+	SessionID            string              `json:"session_id,omitempty"`
+	Result               string              `json:"result,omitempty"`
+	CodeCandidate        string              `json:"code_candidate,omitempty"`
+	ReviewCandidate      string              `json:"review_candidate,omitempty"`
+	Cancelled            bool                `json:"cancelled,omitempty"`
+	LaunchID             string              `json:"launch_id,omitempty"`
 }
 
 func stamp() string {

@@ -31,7 +31,7 @@ def check(root):
             raise ValueError()
         if name in (".lock", "identity.json", "deployment-heartbeat.json") and entry.is_file():
             continue
-        if name == "codex" and entry.is_dir():
+        if name in ("codex", "ollama") and entry.is_dir():
             continue
         match = JOURNAL.fullmatch(name)
         if not (match and entry.is_dir()):

@@ -299,27 +299,65 @@ def read_password(settings):
     return data
 
 
+def install_payload(settings, payload, tree):
+    from update import extract, migrations, release_info
+    from release_version import PUBLIC_VERSION
+
+    with payload.open("rb") as stream:
+        require(hashlib.file_digest(stream, "sha256").hexdigest() == settings["payload_sha256"],
+                "Installation payload checksum changed.")
+        stream.seek(0)
+        extract(stream, tree)
+    require(release_info(tree)[0] == PUBLIC_VERSION and not exists(tree / "update-release.json"),
+            "Fresh install requires the 3.0.0 installation payload.")
+    migrations(tree)
+
+
+def check_install(settings, payload):
+    from update import same_tree
+
+    require(not any(exists(path) for path in (CONFIG / "update-pending.json", STATE / "restore-pending.json")),
+            "A pending update or restore requires recovery before installation.")
+    marker = CONFIG / "install.json"
+    if exists(marker):
+        require(not CONFIG.is_symlink() and not marker.is_symlink() and marker.is_file()
+                and marker.stat().st_uid == ROOT_UID and not marker.stat().st_mode & 0o077
+                and marker.read_bytes() == identity(settings),
+                "Existing installation differs from the selected payload or operator settings. Use the supported update procedure.")
+    current = PREFIX / "current"
+    selected = settings["payload_sha256"]
+    require(re.fullmatch(r"[a-f0-9]{64}", selected), "Invalid installation payload checksum.")
+    destination = PREFIX / selected
+    if exists(current):
+        require(exists(marker) and current.is_symlink() and os.readlink(current) == destination.name
+                and destination.is_dir() and not destination.is_symlink(), "Unexpected active installation release.")
+    with tempfile.TemporaryDirectory(prefix="roadmapper-install-check-") as directory:
+        tree = Path(directory)
+        install_payload(settings, payload, tree)
+        if exists(destination):
+            require(not destination.is_symlink() and destination.is_dir() and same_tree(tree, destination),
+                    "Installed release differs from the selected installation payload.")
+
+
 def release(settings, payload):
     require(not PREFIX.is_symlink() and PREFIX.stat().st_uid == os.geteuid() and PREFIX.stat().st_mode & 0o022 == 0,
             f"Release prefix is not root controlled: {PREFIX}")
     current = PREFIX / "current"
     digest = settings["payload_sha256"]
+    require(re.fullmatch(r"[a-f0-9]{64}", digest), "Invalid installation payload checksum.")
     destination = PREFIX / digest
     if current.is_symlink():
         require(os.readlink(current) == digest, f"Unexpected active release: {current}")
     else:
         require(not exists(current), f"Unexpected active release: {current}")
-    with payload.open("rb") as f:
-        require(hashlib.file_digest(f, "sha256").hexdigest() == digest, "Installation payload checksum changed.")
-        if not exists(destination):
-            with tempfile.TemporaryDirectory(dir=PREFIX) as temp:
-                tree = Path(temp)
-                f.seek(0)
-                subprocess.run(["tar", "-xz", "--no-same-owner", "--same-permissions", "-C", tree],
-                               stdin=f, check=True, timeout=120)
-                require(call(tree / "bin/node", "--version").startswith("v24."), "Bundled Node.js 24 cannot run.")
-                require((tree / "bin/roadmapper-agent").is_file(), "Bundled agent is missing.")
-                tree.rename(destination)
+    if not exists(destination):
+        with tempfile.TemporaryDirectory(dir=PREFIX) as temp:
+            tree = Path(temp)
+            install_payload(settings, payload, tree)
+            require(call(tree / "bin/node", "--version").startswith("v24."), "Bundled Node.js 24 cannot run.")
+            from release_version import PUBLIC_VERSION
+            require(call(tree / "bin/roadmapper-agent", "-version") == PUBLIC_VERSION, "Bundled agent version differs.")
+            tree.rename(destination)
     require(destination.is_dir() and not destination.is_symlink() and destination.stat().st_uid == os.geteuid(),
             f"Unexpected release directory: {destination}")
     if not current.is_symlink():
@@ -438,7 +476,10 @@ def main():
     if action == "validate":
         print(json.dumps(validate(settings, Path(args[0]))))
         return
-    if action == "claim":
+    if action == "check-install":
+        check_install(settings, Path(args[0]))
+        changed = False
+    elif action == "claim":
         changed = claim(settings)
     elif action == "tls":
         tls_check(settings)

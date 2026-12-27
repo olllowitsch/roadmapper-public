@@ -130,6 +130,10 @@ func (line *notLoggedInLine) Write(data []byte) (int, error) {
 func (line notLoggedInLine) found() bool { return line.matched || line.length == len(notLoggedIn) }
 
 func probeCodex(ctx context.Context, home, binary string, missing bool) string {
+	return probeCodexIn(ctx, home, home, binary, missing)
+}
+
+func probeCodexIn(ctx context.Context, home, directory, binary string, missing bool) string {
 	switch {
 	case binary == "" && missing:
 		return "cli_missing"
@@ -146,7 +150,7 @@ func probeCodex(ctx context.Context, home, binary string, missing bool) string {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "login", "status")
-	cmd.Env, cmd.Dir = codexEnv(home), home
+	cmd.Env, cmd.Dir = codexEnv(home), directory
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second

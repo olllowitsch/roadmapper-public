@@ -23,13 +23,14 @@ type diskMeasurement struct {
 }
 
 type healthMeasurement struct {
-	CPU             *float64            `json:"cpu_percent,omitempty"`
-	MemoryTotal     uint64              `json:"memory_total,omitempty"`
-	MemoryAvailable *uint64             `json:"memory_available,omitempty"`
-	Disks           []diskMeasurement   `json:"disks,omitempty"`
-	Storage         *storageMeasurement `json:"storage,omitempty"`
-	Codex           *codexReadiness     `json:"codex,omitempty"`
-	AgeMillis       int64               `json:"age_ms"`
+	CPU                *float64            `json:"cpu_percent,omitempty"`
+	MemoryTotal        uint64              `json:"memory_total,omitempty"`
+	MemoryAvailable    *uint64             `json:"memory_available,omitempty"`
+	Disks              []diskMeasurement   `json:"disks,omitempty"`
+	Storage            *storageMeasurement `json:"storage,omitempty"`
+	ExecutionReadiness []executionProbe    `json:"execution_readiness,omitempty"`
+	Codex              *codexReadiness     `json:"codex,omitempty"`
+	AgeMillis          int64               `json:"age_ms"`
 }
 
 type healthSample struct {
@@ -327,7 +328,11 @@ func encodeHeartbeat(message heartbeat, limit int) []byte {
 			}
 		}
 	}
-	if message.Health.Codex != nil {
+	if len(data) > limit && len(health.ExecutionReadiness) > 0 {
+		health.ExecutionReadiness = nil
+		data, _ = json.Marshal(message)
+	}
+	if len(data) > limit && message.Health.Codex != nil {
 		codex := *message.Health.Codex
 		codex.AlternateHome = ""
 		message.Health.Codex = &codex

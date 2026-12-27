@@ -19,6 +19,14 @@ async function upsert(client: Client, packet: ImportPacket, group: keyof typeof 
     .map(field => field + ' = EXCLUDED.' + field);
   if ('timestamps' in spec) updates.push('updated_at = clock_timestamp()');
   const guards = fixed.map(field => 'existing.' + field + ' = EXCLUDED.' + field);
+  if (group === 'milestones' || group === 'checkpoints') {
+    const identity = group === 'milestones' ? 'c.milestone_id' : 'c.id';
+    guards.push(`(existing.number = EXCLUDED.number OR NOT EXISTS (
+      SELECT 1 FROM public.checkpoints c JOIN public.checkpoint_versions cv ON cv.checkpoint_id = c.id
+      JOIN public.project_versions pv ON pv.id = cv.project_version_id
+      WHERE ${identity} = existing.id AND (cv.status = 'accepted' OR pv.released_at IS NOT NULL)
+    ))`);
+  }
   if (group === 'checkpoint_versions') guards.push("(existing.status <> 'accepted' OR EXCLUDED.status = 'accepted')");
   if (group === 'product_versions') {
     guards.push('(existing.released_at IS NULL OR (existing.released_at = EXCLUDED.released_at' +

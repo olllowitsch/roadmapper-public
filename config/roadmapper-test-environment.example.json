@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "store": "/var/lib/roadmapper-testenv/store",
+  "registries": ["https://registry.npmjs.org/"],
+  "lifecycle_scripts": "deny",
+  "max_tarball_bytes": 67108864,
+  "max_generation_bytes": 1073741824,
+  "run_timeout_seconds": 1800,
+  "retention": { "keep_generations": 4, "max_store_bytes": 8589934592, "min_age_seconds": 86400 },
+  "runtimes": {
+    "node": { "path": "/usr/bin/node" },
+    "npm": { "path": "/usr/bin/npm" },
+    "python": { "path": "/usr/bin/python3", "version_pattern": "Python (\\S+)" },
+    "postgresql": {
+      "path": "/usr/lib/postgresql/16/bin/postgres", "version_pattern": "\\(PostgreSQL\\) (\\S+)",
+      "path_dirs": ["/usr/lib/postgresql/16/bin"], "needs_sockets": true, "smoke_timeout_seconds": 90,
+      "smoke": "set -eu\n# Short private socket dir: the job TMPDIR can exceed the 107-byte Unix socket\n# path limit. The supervisor supplies ROADMAP_SOCKET_DIR (and removes it);\n# under bwrap a mktemp dir in the private /tmp is used. TCP stays disabled.\n# postgres is a child of this shell, never daemonized: the supervisor's\n# process-group stop reaches it on timeout or kill. Only the own running\n# job is signalled, no PID file is trusted.\nd=\"$TMPDIR/pg\"; log=\"$TMPDIR/pg.log\"; s=${ROADMAP_SOCKET_DIR:-$(mktemp -d /tmp/rmpg.XXXXXX)}; pid=\nq() { timeout --foreground -k 2 10 psql -h \"$s\" -U probe -d postgres -XAtc \"$1\"; }\nup() { [ -n \"$pid\" ] && jobs -rp | grep -qx \"$pid\"; }\nhalt() { ! up || kill -INT \"$pid\" 2>/dev/null || true; i=0; while up && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done; }\nstop() { trap - EXIT TERM INT; halt; ! up || kill -KILL \"$pid\" 2>/dev/null || true; [ -z \"$pid\" ] || wait \"$pid\" 2>/dev/null || true; rm -rf \"$s\"; }\nfail() { echo \"postgresql probe failed: $1\" >&2; [ ! -f \"$log\" ] || tail -n 6 \"$log\" >&2; exit 1; }\ntrap stop EXIT\ntrap 'fail terminated' TERM INT\ninitdb -D \"$d\" -A trust -U probe >\"$log\" 2>&1 || fail initdb\npostgres -D \"$d\" -k \"$s\" -c listen_addresses='' -c dynamic_shared_memory_type=mmap </dev/null >>\"$log\" 2>&1 &\npid=$!; t0=$SECONDS\nuntil q 'SELECT 1' >/dev/null 2>&1; do up || fail start; [ $((SECONDS - t0)) -lt 30 ] || fail \"start timeout\"; sleep 0.2; done\ntcp=$(q 'SHOW listen_addresses') || fail connect\n[ -z \"$tcp\" ] || fail \"tcp listener $tcp\"\n[ \"$(q 'SELECT 1')\" = 1 ] || fail select\nhalt; ! up || fail \"stop timeout\"\nwait \"$pid\" || fail stop\npid=\n[ ! -e \"$s/.s.PGSQL.5432\" ] || fail \"socket left behind\"\necho postgresql-ready\n"
+    },
+    "go": {
+      "path": "/usr/local/go/bin/go", "version_args": ["version"], "version_pattern": "go(\\d[^ ]*)",
+      "bundle": "/usr/local/go", "path_dirs": ["/usr/local/go/bin"], "smoke_timeout_seconds": 120,
+      "smoke": "set -eu\ncd \"$TMPDIR\"\nprintf 'package main\\nfunc main() { println(\"go-ready\") }\\n' > probe.go\ngo build -o probe probe.go\n./probe 2>&1 | grep -qx go-ready\n"
+    },
+    "chromium": {
+      "path": "/usr/local/lib/roadmapper-isolated/v1/browser/chromium",
+      "bundle": "/usr/local/lib/roadmapper-isolated/v1/browser", "needs_sockets": true, "version_pattern": "Chromium (\\S+)", "smoke_timeout_seconds": 60,
+      "env": {
+        "ROADMAP_CHROMIUM_BIN": "/usr/local/lib/roadmapper-isolated/v1/browser/chromium",
+        "ROADMAP_PLAYWRIGHT_MODULE": "/usr/local/lib/roadmapper-isolated/v1/browser/playwright-core"
+      },
+      "smoke": "set -eu\ncd \"$TMPDIR\"\ncat > probe.cjs <<'JS'\nconst { chromium } = require(process.env.ROADMAP_PLAYWRIGHT_MODULE);\nconst guard = setTimeout(() => { console.error('chromium probe timeout'); process.exit(124); }, 50000);\n(async () => {\n  let browser;\n  try {\n    browser = await chromium.launch({ executablePath: process.env.ROADMAP_CHROMIUM_BIN, headless: true, timeout: 30000,\n      args: ['--disable-gpu', '--disable-software-rasterizer', '--disable-dev-shm-usage'] });\n    const page = await browser.newPage();\n    await page.setContent('<main id=\"probe\"><p>ready</p></main><script>document.getElementById(\"probe\").dataset.n = String(6 * 7)</script>', { timeout: 15000 });\n    const text = await page.textContent('#probe p', { timeout: 15000 });\n    const n = await page.getAttribute('#probe', 'data-n', { timeout: 15000 });\n    if (text !== 'ready' || n !== '42') throw new Error('DOM not rendered: ' + JSON.stringify([text, n]));\n    console.log('chromium-ready');\n  } finally {\n    if (browser) await browser.close();\n    clearTimeout(guard);\n  }\n})().catch(e => { console.error('chromium probe failed: ' + String(e && e.message || e).split('\\n')[0]); process.exit(1); });\nJS\nout=$(node probe.cjs)\n[ \"$out\" = chromium-ready ] || { echo \"chromium probe: unexpected output\" >&2; exit 1; }\necho chromium-ready\n"
+    }
+  },
+  "fixtures": []
+}

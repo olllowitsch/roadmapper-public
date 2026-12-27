@@ -91,9 +91,8 @@ def unpack(path, directory):
 def platform_check():
     info = platform.freedesktop_os_release()
     require(platform.system() == "Linux" and platform.machine() == "x86_64"
-            and info["ID"] == "ubuntu" and (info["VERSION_ID"], sys.version_info[:2])
-            in (("24.04", (3, 12)), ("26.04", (3, 14))),
-            "Ubuntu 24.04/26.04 amd64 mit System-Python 3.12/3.14 und python3-venv erforderlich.")
+            and info["ID"] == "ubuntu" and (info["VERSION_ID"], sys.version_info[:2]) == ("26.04", (3, 14)),
+            "Roadmapper v3.0.0 erfordert Ubuntu 26.04 amd64 mit System-Python 3.14 und python3-venv.")
     require(datetime.now(timezone.utc).year >= 2026, "Systemzeit falsch. UTC und NTP prüfen.")
     if Path("/run/systemd/system").is_dir():
         result = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
@@ -131,8 +130,10 @@ def deploy(args, root, venv):
     elif args.action == "agent":
         config = json.loads(args.agent.read_text())
         require(isinstance(config, dict) and set(config) <= {"agent_action", "agent_id", "agent_credential_file",
-                "agent_ca_file", "agent_workspaces", "agent_maintenance_confirmed"}, "Unzulässige Agent-Optionen.")
-        archive = next(root.glob("roadmapper-external-agent-*.tar.gz"))
+                "agent_ca_file", "agent_workspaces", "agent_maintenance_confirmed", "agent_toolchain_lock"},
+                "Unzulässige Agent-Optionen.")
+        archive = root / f"roadmapper-external-agent-{TAG[1:]}-linux-amd64.tar.gz"
+        require(archive.is_file(), "Agent-Archiv passt nicht zum Release-Tag.")
         config.update(agent_archive=str(archive), agent_version=TAG[1:], agent_sha256=digest(archive))
         apply = [venv / "bin/ansible-playbook", "-i", root / "ansible/inventory.yml",
                  root / "ansible/agent.yml", "-e", json.dumps(config)]

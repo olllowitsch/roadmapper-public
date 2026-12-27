@@ -1,6 +1,6 @@
 {
   "name": "brosoft-roadmapper",
-  "version": "1.0.0-m90.40.r1.agent-management.rc1",
+  "version": "3.0.0",
   "private": true,
   "license": "MIT",
   "engines": {

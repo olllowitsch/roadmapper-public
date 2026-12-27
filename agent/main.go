@@ -29,7 +29,7 @@ import (
 //go:embed NOTICES.txt
 var licenseNotices string
 
-var version = "1.0.0-m90.40.r1.agent-management.rc1"
+var version = "3.0.0"
 
 const pullPath = "/api/agent/v1/pull"
 const heartbeatInterval = 10 * time.Second
@@ -41,34 +41,57 @@ var (
 )
 
 type config struct {
-	Origin        string `json:"origin"`
-	AgentID       string `json:"agent_id"`
-	Token         string `json:"token_file"`
-	CA            string `json:"ca_file"`
-	Spool         string `json:"spool_directory"`
-	WorkspaceRoot string `json:"workspace_root"`
+	Origin             string `json:"origin"`
+	AgentID            string `json:"agent_id"`
+	Token              string `json:"token_file"`
+	CA                 string `json:"ca_file"`
+	Spool              string `json:"spool_directory"`
+	WorkspaceRoot      string `json:"workspace_root"`
+	TestDBBroker       string `json:"test_db_broker,omitempty"`
+	StrictReviewSocket string `json:"strict_review_socket,omitempty"`
+	// M10.70: total runtime and inactivity limits of each executor run.
+	ExecutionLimits *executionLimitsConfig `json:"execution_limits,omitempty"`
 }
 
 type heartbeat struct {
-	Health                  *healthMeasurement `json:"health,omitempty"`
-	AcceptWorkspaceCheck    bool               `json:"accept_workspace_path_check,omitempty"`
-	AcceptIsolatedLifecycle bool               `json:"accept_isolated_lifecycle,omitempty"`
-	AcceptDevelopment       bool               `json:"accept_development,omitempty"`
-	AcceptCodexProfiles     bool               `json:"accept_codex_profiles,omitempty"`
-	AcceptReviewResume      bool               `json:"accept_review_resume,omitempty"`
-	AcceptCode              bool               `json:"accept_code,omitempty"`
-	AcceptVerifiedMain      bool               `json:"accept_verified_main,omitempty"`
-	AcceptRelease           bool               `json:"accept_release,omitempty"`
-	ManageAcceptance        bool               `json:"manage_acceptance,omitempty"`
-	AcceptSetAside          bool               `json:"accept_set_aside,omitempty"`
-	AcceptRevisionRestart   bool               `json:"accept_revision_restart,omitempty"`
-	AcceptGit               bool               `json:"accept_git,omitempty"`
-	ID                      string             `json:"agent_id"`
-	Version                 string             `json:"agent_version"`
-	OS                      string             `json:"os_info"`
-	AcceptJobs              bool               `json:"accept_jobs,omitempty"`
-	AcceptCodex             bool               `json:"accept_codex,omitempty"`
-	ManageJobs              bool               `json:"manage_jobs,omitempty"`
+	Executors                 []executorCapability `json:"executors,omitempty"`
+	AcceptRoadmapPlanner      bool                 `json:"accept_roadmap_planner,omitempty"`
+	AcceptMilestoneReview     bool                 `json:"accept_milestone_review,omitempty"`
+	AcceptCodePackages        bool                 `json:"accept_code_packages,omitempty"`
+	AcceptAdministrativeTests bool                 `json:"accept_administrative_tests,omitempty"`
+	AcceptModelEscalation     bool                 `json:"accept_model_escalation,omitempty"`
+	AcceptExtendedSessions    bool                 `json:"accept_extended_sessions,omitempty"`
+	AcceptRoleSessions        bool                 `json:"accept_checkpoint_sessions,omitempty"`
+	AcceptCoherent            bool                 `json:"accept_coherent_prompt,omitempty"`
+	AcceptLargePrompt         bool                 `json:"accept_large_prompt,omitempty"`
+	AcceptCodeBase            bool                 `json:"accept_code_base,omitempty"`
+	AcceptReviewComparison    bool                 `json:"accept_review_comparison,omitempty"`
+	AcceptReviewEnvironment   bool                 `json:"accept_review_environment,omitempty"`
+	Health                    *healthMeasurement   `json:"health,omitempty"`
+	AcceptWorkspaceCheck      bool                 `json:"accept_workspace_path_check,omitempty"`
+	AcceptProjectImport       bool                 `json:"accept_project_import,omitempty"`
+	AcceptProjectExport       bool                 `json:"accept_project_export,omitempty"`
+	AcceptIsolatedLifecycle   bool                 `json:"accept_isolated_lifecycle,omitempty"`
+	AcceptDevelopmentReview   bool                 `json:"accept_development_review,omitempty"`
+	AcceptDevelopment         bool                 `json:"accept_development,omitempty"`
+	AcceptCodexProfiles       bool                 `json:"accept_codex_profiles,omitempty"`
+	AcceptReviewResume        bool                 `json:"accept_review_resume,omitempty"`
+	AcceptCode                bool                 `json:"accept_code,omitempty"`
+	AcceptVerifiedMain        bool                 `json:"accept_verified_main,omitempty"`
+	AcceptPrivateBatch        bool                 `json:"accept_private_batch,omitempty"`
+	AcceptInitialGitRetry     bool                 `json:"accept_initial_git_retry,omitempty"`
+	AcceptGitRecovery         bool                 `json:"accept_git_recovery,omitempty"`
+	AcceptRelease             bool                 `json:"accept_release,omitempty"`
+	ManageAcceptance          bool                 `json:"manage_acceptance,omitempty"`
+	AcceptSetAside            bool                 `json:"accept_set_aside,omitempty"`
+	AcceptRevisionRestart     bool                 `json:"accept_revision_restart,omitempty"`
+	AcceptGit                 bool                 `json:"accept_git,omitempty"`
+	ID                        string               `json:"agent_id"`
+	Version                   string               `json:"agent_version"`
+	OS                        string               `json:"os_info"`
+	AcceptJobs                bool                 `json:"accept_jobs,omitempty"`
+	AcceptCodex               bool                 `json:"accept_codex,omitempty"`
+	ManageJobs                bool                 `json:"manage_jobs,omitempty"`
 }
 
 func readFile(path string, limit int64, allowMode func(os.FileMode) bool) ([]byte, error) {
@@ -126,6 +149,15 @@ func readConfig(path string) (config, string, error) {
 		(cfg.CA != "" && !filepath.IsAbs(cfg.CA)) {
 		return cfg, "", errors.New("configure a provisioned agent UUID and absolute credential paths")
 	}
+	if cfg.TestDBBroker != "" && (!filepath.IsAbs(cfg.TestDBBroker) || filepath.Clean(cfg.TestDBBroker) != cfg.TestDBBroker) {
+		return cfg, "", errors.New("invalid test database broker socket path")
+	}
+	if cfg.StrictReviewSocket != "" && (!filepath.IsAbs(cfg.StrictReviewSocket) || filepath.Clean(cfg.StrictReviewSocket) != cfg.StrictReviewSocket) {
+		return cfg, "", errors.New("configure an absolute strict REVIEW socket path")
+	}
+	if _, err := cfg.ExecutionLimits.resolve(); err != nil {
+		return cfg, "", err
+	}
 	if (cfg.Spool != "" || cfg.WorkspaceRoot != "") &&
 		(!filepath.IsAbs(cfg.Spool) || !filepath.IsAbs(cfg.WorkspaceRoot)) {
 		return cfg, "", errors.New("configure absolute HELPER spool and workspace directories together")
@@ -157,6 +189,7 @@ func newClient(ca string) (*http.Client, error) {
 }
 
 var errHeartbeatTooLarge = errors.New("heartbeat rejected (HTTP 413)")
+var errHeartbeatInvalid = errors.New("heartbeat rejected (HTTP 400)")
 
 func pull(ctx context.Context, client *http.Client, endpoint, token string, payload []byte, acceptJobs bool) (pullReply, error) {
 	resp, err := post(ctx, client, endpoint, token, payload)
@@ -171,17 +204,44 @@ func pull(ctx context.Context, client *http.Client, endpoint, token string, payl
 		return decodeReply(resp, acceptJobs)
 	case resp.StatusCode == http.StatusRequestEntityTooLarge:
 		return pullReply{}, errHeartbeatTooLarge
+	case resp.StatusCode == http.StatusBadRequest:
+		return pullReply{}, errHeartbeatInvalid
 	default:
 		return pullReply{}, fmt.Errorf("heartbeat rejected (HTTP %d)", resp.StatusCode)
 	}
 }
 
 func pullHeartbeat(ctx context.Context, client *http.Client, endpoint, token string, message heartbeat) (pullReply, error) {
-	data := encodeHeartbeat(message, heartbeatLimit)
-	reply, err := pull(ctx, client, endpoint, token, data, message.AcceptJobs)
-	if errors.Is(err, errHeartbeatTooLarge) && len(data) > legacyHeartbeatLimit {
-		// An older proxy or server rejects the oversized body before processing the pull.
-		return pull(ctx, client, endpoint, token, encodeHeartbeat(message, legacyHeartbeatLimit), message.AcceptJobs)
+	attempt := func(message heartbeat) (pullReply, error) {
+		data := encodeHeartbeat(message, heartbeatLimit)
+		reply, err := pull(ctx, client, endpoint, token, data, message.AcceptJobs)
+		if errors.Is(err, errHeartbeatTooLarge) && len(data) > legacyHeartbeatLimit {
+			// An older proxy or server rejects the oversized body before processing the pull.
+			return pull(ctx, client, endpoint, token, encodeHeartbeat(message, legacyHeartbeatLimit), message.AcceptJobs)
+		}
+		return reply, err
+	}
+	reply, err := attempt(message)
+	if errors.Is(err, errHeartbeatInvalid) && message.AcceptMilestoneReview {
+		message.AcceptMilestoneReview = false
+		reply, err = attempt(message)
+	}
+	if errors.Is(err, errHeartbeatInvalid) && message.AcceptRoadmapPlanner {
+		message.AcceptRoadmapPlanner = false
+		reply, err = attempt(message)
+	}
+	if errors.Is(err, errHeartbeatInvalid) && message.AcceptCodePackages {
+		message.AcceptCodePackages = false
+		reply, err = attempt(message)
+	}
+	if errors.Is(err, errHeartbeatInvalid) && message.AcceptProjectImport {
+		message.AcceptProjectImport = false
+		reply, err = attempt(message)
+	}
+	if errors.Is(err, errHeartbeatInvalid) && message.AcceptProjectExport {
+		// Older servers reject unknown capability fields before dispatching work.
+		message.AcceptProjectExport = false
+		return attempt(message)
 	}
 	return reply, err
 }
@@ -201,7 +261,8 @@ func run(ctx context.Context, path string) error {
 	}
 	defer client.CloseIdleConnections()
 
-	a := jobAgent{client: client, endpoint: endpoint, token: token, id: cfg.AgentID}
+	limits, _ := cfg.ExecutionLimits.resolve() // validated by readConfig
+	a := jobAgent{client: client, endpoint: endpoint, token: token, id: cfg.AgentID, strictReviewSocket: cfg.StrictReviewSocket, testDBBroker: cfg.TestDBBroker, limits: limits}
 	interval := heartbeatInterval
 	if cfg.Spool != "" {
 		a.spool, err = openSpool(cfg, path, endpoint)
@@ -220,16 +281,22 @@ func run(ctx context.Context, path string) error {
 	}()
 	if a.spool != nil {
 		a.codex = &codexEvidence{}
+		a.ollama = &atomic.Pointer[executorCapability]{}
+		a.claudeStatus = &atomic.Pointer[string]{}
+		a.quotas = &quotaReadings{}
 		if a.recoverReports(workCtx, &workers) != nil || a.recoverGitReports(workCtx, &workers) != nil {
 			return errors.New("cannot inspect agent spool")
 		}
 	}
 
-	var codexStatus atomic.Pointer[codexSample]
+	var legacy codexMonitor
+	var executionReadiness atomic.Pointer[[]executionProbe]
 	if a.spool != nil {
-		workers.Go(func() {
-			monitorCodex(workCtx, a.spool.path, a.codex, func(sample codexSample) { codexStatus.Store(&sample) })
-		})
+		workers.Go(func() { a.monitorQuota(workCtx) })
+		workers.Go(func() { monitorOllama(workCtx, a.spool.path, a.ollama) })
+		workers.Go(func() { monitorClaude(workCtx, a.spool.path, a.claudeStatus) })
+		workers.Go(func() { legacy.run(workCtx, a) })
+		workers.Go(func() { monitorExecutionReadiness(workCtx, a.spool.path, a.testDBBroker, &executionReadiness) })
 	}
 	samples := make(chan healthSample, 1)
 	storagePaths := make(chan []string, 1)
@@ -242,23 +309,27 @@ func run(ctx context.Context, path string) error {
 			if age < 2*heartbeatInterval {
 				sample.AgeMillis = age.Milliseconds()
 				health = &sample.healthMeasurement
-				if codex := codexStatus.Load(); codex != nil {
-					now := time.Now()
-					if age := now.Sub(codex.at); age < codexProbeLifetime {
-						report := codex.report
-						report.AgeMillis = age.Milliseconds()
-						report.Run = a.codex.latest(now)
-						health.Codex = &report
-					}
-				}
+				legacy.report(health, a)
 			}
 		default:
 		}
+		if samples := executionReadiness.Load(); samples != nil {
+			if health == nil {
+				health = &healthMeasurement{AgeMillis: -1}
+			}
+			now := time.Now()
+			for _, sample := range *samples {
+				sample.AgeMillis = now.Sub(sample.checked).Milliseconds()
+				health.ExecutionReadiness = append(health.ExecutionReadiness, sample)
+			}
+		}
+		development := a.spool != nil && developmentAvailable()
+		administrative := a.spool != nil && administrativeHost(cfg.TestDBBroker)
 		return heartbeat{
-			Health: health, ID: cfg.AgentID, Version: version, OS: runtime.GOOS + "/" + runtime.GOARCH,
-			AcceptWorkspaceCheck: acceptWorkspaceCheck, AcceptDevelopment: accept && developmentAvailable(),
-			AcceptJobs: accept, AcceptCodex: accept, AcceptCode: accept, AcceptReviewResume: accept, AcceptCodexProfiles: accept, AcceptIsolatedLifecycle: accept,
-			AcceptRelease: acceptGit, AcceptVerifiedMain: acceptGit, ManageJobs: a.spool != nil, ManageAcceptance: a.spool != nil, AcceptGit: acceptGit, AcceptRevisionRestart: acceptGit, AcceptSetAside: acceptGit,
+			Executors: a.discoverExecutors(legacy.configured.Load(), development, administrative), Health: health, ID: cfg.AgentID, Version: version, OS: runtime.GOOS + "/" + runtime.GOARCH,
+			AcceptAdministrativeTests: administrative, AcceptWorkspaceCheck: acceptWorkspaceCheck, AcceptDevelopment: accept && development, AcceptDevelopmentReview: accept && development,
+			AcceptMilestoneReview: accept, AcceptRoadmapPlanner: accept, AcceptCodePackages: accept, AcceptModelEscalation: accept, AcceptExtendedSessions: accept, AcceptRoleSessions: accept, AcceptCoherent: accept, AcceptLargePrompt: accept, AcceptReviewEnvironment: accept, AcceptReviewComparison: accept, AcceptCodeBase: accept, AcceptJobs: accept, AcceptCodex: accept, AcceptCode: accept, AcceptReviewResume: accept, AcceptCodexProfiles: accept, AcceptIsolatedLifecycle: accept,
+			AcceptRelease: acceptGit, AcceptVerifiedMain: acceptGit, AcceptGitRecovery: acceptGit, AcceptInitialGitRetry: acceptGit, AcceptPrivateBatch: acceptGit, ManageJobs: a.spool != nil, ManageAcceptance: a.spool != nil, AcceptGit: acceptGit, AcceptRevisionRestart: acceptGit, AcceptSetAside: acceptGit, AcceptProjectExport: acceptGit, AcceptProjectImport: acceptGit,
 		}
 	}
 	gitSlot := make(chan struct{}, 1)
@@ -323,6 +394,22 @@ func run(ctx context.Context, path string) error {
 				a.executeGit(workCtx, order)
 			})
 		}
+		if acceptGit && reply.GitOperation == nil && reply.ProjectExport != nil {
+			order := *reply.ProjectExport
+			gitSlot <- struct{}{}
+			workers.Go(func() {
+				defer func() { <-gitSlot }()
+				a.exportProjectGit(workCtx, order)
+			})
+		}
+		if acceptGit && reply.GitOperation == nil && reply.ProjectExport == nil && reply.ProjectImport != nil {
+			order := *reply.ProjectImport
+			gitSlot <- struct{}{}
+			workers.Go(func() {
+				defer func() { <-gitSlot }()
+				a.importProject(workCtx, order)
+			})
+		}
 		if acceptWorkspaceCheck && reply.WorkspacePathCheck != nil {
 			check := *reply.WorkspacePathCheck
 			workspaceCheckSlot <- struct{}{}
@@ -332,8 +419,8 @@ func run(ctx context.Context, path string) error {
 			})
 		}
 		job := reply.Job
-		if job.ID != "" {
-			dir, err := a.spool.record(job)
+		if job.ID != "" && job.authorizedFor(a.id) {
+			dir, err := a.spool.record(reply)
 			if err == nil {
 				slots <- struct{}{}
 				workers.Go(func() {
@@ -353,6 +440,18 @@ func run(ctx context.Context, path string) error {
 }
 
 func main() {
+	if len(os.Args) == 7 && os.Args[1] == "--probe-review-runtime" {
+		if reason := probeReviewToolchain(os.Args[2], os.Args[3], os.Args[4], os.Args[5], os.Args[6]); reason != "" {
+			fmt.Fprintln(os.Stderr, "roadmapper-review-blocked:"+reason)
+			os.Exit(125)
+		}
+		fmt.Println("roadmapper-restricted-review-ok")
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--claude-stdio" {
+		claudeRelay()
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "--supervise-helper" {
 		if supervise(os.Args[2]) != nil {
 			os.Exit(1)

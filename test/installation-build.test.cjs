@@ -21,10 +21,21 @@ test('use packaged metadata without falling back to package.json or inventing a 
   const first = { version: '1.0.0-rc.1', buildId: '0123456789abcdef' };
   const builtAt = '2026-12-12T12:00:00.000Z';
   writeFileSync(metadata, JSON.stringify({ ...first, builtAt }));
-  assert.deepEqual(readInstallationBuild(directory), { label: '1.0.0-rc.1 · 0123456789abcdef', builtAt });
+  assert.deepEqual(readInstallationBuild(directory), { label: '1.0.0-rc.1 · 0123456789abcdef', buildId: first.buildId, builtAt });
 
   writeFileSync(metadata, JSON.stringify({ ...first, buildId: '9876543210abcdef', builtAt: 'fake' }));
-  assert.deepEqual(readInstallationBuild(directory), { label: '1.0.0-rc.1 · 9876543210abcdef' });
+  assert.deepEqual(readInstallationBuild(directory), { label: '1.0.0-rc.1 · 9876543210abcdef', buildId: '9876543210abcdef' });
+
+  const base = { label: first.version + ' · ' + first.buildId, buildId: first.buildId };
+  const optional = { commit: 'abcde'.repeat(8), builtAt, installedCheckpoint: 'M60.90' };
+  for (const [extra, expected] of [
+    [{}, {}], [optional, optional],
+    [{ commit: 'abc1234', installedCheckpoint: '<img>', builtAt: '2026' }, {}],
+    [{ commit: optional.commit, unrelated: 'ignored' }, { commit: optional.commit }],
+  ]) {
+    writeFileSync(metadata, JSON.stringify({ ...first, ...extra }));
+    assert.deepEqual(readInstallationBuild(directory), { ...base, ...expected });
+  }
 });
 
 test('escape instance names for text and double-quoted attributes', () => {

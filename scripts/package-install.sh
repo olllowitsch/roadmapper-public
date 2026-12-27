@@ -14,6 +14,17 @@ output=$(realpath -- "$1")
 source_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd -- "$source_dir"
 version=$(node -p 'require("./package.json").version')
+python3 -B - "$version" <<'PYTHON'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "ansible/roles/roadmapper_install/files")
+from release_version import PUBLIC_VERSION, check_migrations
+
+if sys.argv[1] != PUBLIC_VERSION:
+    raise SystemExit("V3 packaging requires version 3.0.0.")
+check_migrations(Path("migrations"))
+PYTHON
 name=roadmapper-install-$version-linux-amd64
 if [[ $kind == update ]]; then
     name=roadmapper-update-m50.30-$version-linux-amd64
@@ -38,6 +49,7 @@ bundle=$work/$name
 mkdir "$bundle"
 cp -r "$release/ansible" "$bundle/"
 cp docs/ANSIBLE-M50.20.md "$bundle/INSTALL.md"
+cp docs/AGENT-TOOLCHAIN.md "$bundle/AGENT-TOOLCHAIN.md"
 
 archive() {
     LC_ALL=C tar --sort=name --format=gnu --mtime=@0 --owner=0 --group=0 --numeric-owner \

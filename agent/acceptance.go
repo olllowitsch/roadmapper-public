@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,10 +42,11 @@ func (order acceptanceOrder) valid() bool {
 }
 
 type acceptanceProof struct {
-	Head       *string `json:"candidate_head"`
-	Tree       *string `json:"candidate_tree"`
-	TargetTree *string `json:"target_tree"`
-	Commit     *string `json:"target_commit"`
+	Head        *string         `json:"candidate_head"`
+	Tree        *string         `json:"candidate_tree"`
+	TargetTree  *string         `json:"target_tree"`
+	Commit      *string         `json:"target_commit"`
+	Uncommitted *batchNonCommit `json:"batch_uncommitted,omitempty"`
 }
 
 type acceptancePlan struct {
@@ -75,20 +78,38 @@ func (a jobAgent) executeAcceptance(ctx context.Context, order gitAssignment) {
 		return
 	}
 	record := "result-" + strconv.Itoa(order.Attempt) + ".json"
+	if !missing(filepath.Join(journal, "rejected-"+record)) {
+		return
+	}
 	var stored acceptanceResult
 	if missing(filepath.Join(journal, record)) {
 		stored.Result = runGitAssignment(ctx, a.spool.root.Name(), order, journal, lock, false)
 		stored.Proof = stored.Result.Acceptance
-	} else if loadRecord(journal, record, &stored) != nil {
-		log.Print("Acceptance result journal could not be read")
-		return
-	} else if stored.Result.Status == "completed" {
-		if stored.Proof == nil || stored.Proof.Commit == nil {
-			return
+	} else if loadRecord(journal, record, &stored) != nil ||
+		(stored.Result.Status == "completed" && (!order.Acceptance.Apply || stored.Proof == nil || stored.Proof.Commit == nil || !commitPattern.MatchString(*stored.Proof.Commit))) {
+		log.Print("Invalid acceptance result journal; reporting safe failure")
+		stored.Result = acceptanceFailure(order, "Invalid acceptance result journal. Verify Git state before retrying.")
+		stored.Proof = stored.Result.Acceptance
+	} else if stored.Result.Status == "blocked" && stored.Proof != nil && stored.Proof.Uncommitted != nil {
+		// Replaying a failed attempt must never advance main. Drop the recovery
+		// permission unless the same pre-transaction failure is still observable.
+		checked := runGitAssignment(ctx, a.spool.root.Name(), order, journal, lock, true)
+		if checked.Acceptance == nil || checked.Acceptance.Uncommitted == nil ||
+			*checked.Acceptance.Uncommitted != *stored.Proof.Uncommitted {
+			stored.Proof.Uncommitted = nil
 		}
+	} else if stored.Result.Status == "completed" {
 		order.Acceptance.TargetCommit = *stored.Proof.Commit
 		stored.Result = runGitAssignment(ctx, a.spool.root.Name(), order, journal, lock, true)
 		stored.Proof = stored.Result.Acceptance
+		// A recorded success always takes precedence over an absent intent
+		// record. A failed recheck cannot prove this attempt never committed.
+		stored.Proof.Uncommitted = nil
+	}
+	// Normalize results persisted by older agents before replay, too.
+	if stored.Result.Detail != nil {
+		detail := reportDetail(*stored.Result.Detail)
+		stored.Result.Detail = &detail
 	}
 	if saveRecord(journal, record, stored) != nil {
 		log.Print("Acceptance result could not be recorded; the Git operation will be checked again")
@@ -96,10 +117,52 @@ func (a jobAgent) executeAcceptance(ctx context.Context, order gitAssignment) {
 	}
 	report := gitReport{Agent: a.id, Operation: order.ID, Event: "acceptance_finished", Attempt: order.Attempt,
 		gitResult: stored.Result, acceptanceProof: stored.Proof}
-	a.reportGitAttempt(ctx, journal, "ack-"+strconv.Itoa(order.Attempt)+".json", report)
+	ack := "ack-" + strconv.Itoa(order.Attempt) + ".json"
+	if a.reportGitAttempt(ctx, journal, ack, report) != http.StatusBadRequest {
+		return
+	}
+	// A definite protocol rejection is not an uncertain delivery. Rebuild a
+	// failure solely from the current assignment, never retry a malformed success.
+	log.Printf("Acceptance %s attempt %d rejected (HTTP 400); reporting safe failure", order.ID, order.Attempt)
+	failure := acceptanceFailure(order, "Agent result rejected (HTTP 400). Check agent compatibility and the Git state before retrying.")
+	stored = acceptanceResult{Result: failure, Proof: failure.Acceptance}
+	if saveRecord(journal, record, stored) != nil {
+		log.Print("Could not save acceptance rejection")
+		return
+	}
+	report.gitResult, report.acceptanceProof = stored.Result, stored.Proof
+	if a.reportGitAttempt(ctx, journal, ack, report) == http.StatusBadRequest {
+		log.Printf("Acceptance %s attempt %d fallback rejected; delivery stopped. Check server compatibility and agent journal.", order.ID, order.Attempt)
+		if saveRecord(journal, "rejected-"+record, true) != nil {
+			log.Print("Could not record permanent acceptance rejection")
+		}
+	}
+}
+
+// The API accepts 1..250 printable ASCII bytes. Bound the escaped form,
+// retaining the path tail and a fingerprint even for non-UTF8 Git names.
+func reportDetail(detail string) string {
+	if detail == "" {
+		return "No diagnostic available."
+	}
+	if strings.IndexFunc(detail, func(r rune) bool { return r < 32 || r > 126 }) >= 0 {
+		detail = strconv.QuoteToASCII(detail)
+	}
+	return shortenDetail(detail, 250)
+}
+
+func shortenDetail(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	digest := sha256.Sum256([]byte(text))
+	marker := fmt.Sprintf("...[sha256:%x]...", digest[:8])
+	n := (limit - len(marker)) / 2
+	return text[:n] + marker + text[len(text)-n:]
 }
 
 func acceptanceFailure(order gitAssignment, detail string) gitResult {
+	detail = reportDetail(detail)
 	status := "inspect_failed"
 	proof := &acceptanceProof{}
 	if order.Acceptance.Apply {
@@ -137,7 +200,7 @@ func protectedCandidatePath(name string, regularFile func() bool) bool {
 }
 
 func protectedCandidateDetail(name string) string {
-	return fmt.Sprintf("Candidate path %+q matches a credential, job log or transfer artifact. Keep it outside the tracked candidate.", name)
+	return "Candidate path " + shortenDetail(strconv.QuoteToASCII(name), 140) + " matches a credential, job log or transfer artifact. Keep it outside the tracked candidate."
 }
 
 func gitValue(git repositoryGit, args ...string) string {
@@ -182,8 +245,17 @@ func supportedIndexEntries(git repositoryGit) (string, bool) {
 // Stage the tested working files in a private copy of the revision index.
 // The operator's staging area and the candidate branch are never modified.
 func candidateTrees(ctx context.Context, git repositoryGit, path, admin, journal string, order gitAssignment) (string, string, string, string) {
-	worktree := func(args ...string) *exec.Cmd { return gitCommand(ctx, path, args...) }
-	if !supportedIndex(worktree) || !missing(filepath.Join(admin, "index.lock")) || !safeRemoval(path) {
+	return candidateTreesWithObjects(ctx, git, path, admin, journal, order, nil)
+}
+
+func candidateTreesWithObjects(ctx context.Context, git repositoryGit, path, admin, journal string, order gitAssignment, objects []string) (string, string, string, string) {
+	worktree := func(args ...string) *exec.Cmd {
+		cmd := gitCommand(ctx, path, append([]string{"--git-dir=" + admin, "--work-tree=" + path}, args...)...)
+		cmd.Env = append(cmd.Env, objects...)
+		return cmd
+	}
+	original, supported := supportedIndexEntries(worktree)
+	if !supported || !missing(filepath.Join(admin, "index.lock")) || !safeRemoval(path) {
 		return "", "", "", "The candidate has unsupported index entries, nested Git metadata or an active index lock."
 	}
 	head := gitValue(worktree, "rev-parse", "--verify", "HEAD")
@@ -191,16 +263,24 @@ func candidateTrees(ctx context.Context, git repositoryGit, path, admin, journal
 	if err != nil || !commitPattern.MatchString(head) {
 		return "", "", "", "The candidate files and branch tip could not be enumerated."
 	}
-	for name := range strings.SplitSeq(string(paths), "\x00") {
-		if name == "" {
-			continue
+	var working *reviewWorkingSet
+	if objects != nil {
+		working = reviewWorkingFiles(path, paths, original)
+		if working == nil {
+			return "", "", "", "Unsafe review candidate file."
 		}
-		if protectedCandidatePath(name, func() bool {
-			info, err := os.Lstat(filepath.Join(path, name))
-			// A deleted source file has no working contents to stage.
-			return os.IsNotExist(err) || (err == nil && info.Mode().IsRegular())
-		}) {
-			return "", "", "", protectedCandidateDetail(name)
+	} else {
+		for name := range strings.SplitSeq(string(paths), "\x00") {
+			if name == "" {
+				continue
+			}
+			if protectedCandidatePath(name, func() bool {
+				info, err := os.Lstat(filepath.Join(path, name))
+				// A deleted source file has no working contents to stage.
+				return os.IsNotExist(err) || (err == nil && info.Mode().IsRegular())
+			}) {
+				return "", "", "", protectedCandidateDetail(name)
+			}
 		}
 	}
 	scratch, err := os.MkdirTemp(journal, "index-")
@@ -221,12 +301,26 @@ func candidateTrees(ctx context.Context, git repositoryGit, path, admin, journal
 		return cmd
 	}
 	const stageFailure = "The complete working candidate could not be staged in the private index."
+	if objects != nil {
+		if copied, ok := supportedIndexEntries(private); !ok || copied != original {
+			return "", "", "", "The candidate index changed while it was being copied."
+		}
+	}
 	if private("add", "--all", "--", ".").Run() != nil {
 		return "", "", "", stageFailure
 	}
 	entries, ok := supportedIndexEntries(private)
 	if !ok {
 		return "", "", "", stageFailure
+	}
+	if objects != nil {
+		current, ok := supportedIndexEntries(worktree)
+		again, err := worktree("ls-files", "-z", "--cached", "--others", "--exclude-standard").Output()
+		if !ok || current != original || err != nil || !slices.Equal(paths, again) ||
+			!missing(filepath.Join(admin, "index.lock")) || !safeRemoval(path) ||
+			!working.matches(reviewWorkingFiles(path, again, current)) {
+			return "", "", "", "The candidate changed during private staging."
+		}
 	}
 	// Check the actual staged paths and modes as well, in case the worktree
 	// changed between enumeration and staging.
@@ -236,13 +330,26 @@ func candidateTrees(ctx context.Context, git repositoryGit, path, admin, journal
 		}
 		meta, name, _ := strings.Cut(entry, "\t")
 		mode, _, _ := strings.Cut(meta, " ")
+		if objects != nil {
+			file, found := working.files[name]
+			if !found || file.mode != mode {
+				return "", "", "", stageFailure
+			}
+			delete(working.files, name)
+		}
 		if protectedCandidatePath(name, func() bool { return mode == "100644" || mode == "100755" }) {
 			return "", "", "", protectedCandidateDetail(name)
 		}
 	}
+	if working != nil && len(working.files) != 0 {
+		return "", "", "", stageFailure
+	}
 	tree := gitValue(private, "write-tree")
 	if !commitPattern.MatchString(tree) || gitValue(worktree, "rev-parse", "--verify", "HEAD") != head {
 		return "", "", "", "The candidate changed while it was being recorded."
+	}
+	if order.Acceptance == nil { // REVIEW observes the working candidate before the export exists.
+		return head, tree, "", ""
 	}
 	// Recurse into docs so the pathspec filters file entries within the changed tree.
 	if git("diff-tree", "-r", "--quiet", order.Base, tree, "--", exportedRoadmap).Run() != nil {
@@ -268,6 +375,10 @@ func candidateTrees(ctx context.Context, git repositoryGit, path, admin, journal
 }
 
 func runAcceptance(ctx context.Context, git repositoryGit, order gitAssignment, journal, mainTip string, lock *os.File, recheck bool) gitResult {
+	return consolidate(ctx, git, order, journal, mainTip, lock, recheck, os.Rename)
+}
+
+func consolidate(ctx context.Context, git repositoryGit, order gitAssignment, journal, mainTip string, lock *os.File, recheck bool, move func(string, string) error) gitResult {
 	request := order.Acceptance
 	fail := func(detail string) gitResult { return acceptanceFailure(order, detail) }
 	if journal == "" || lock == nil {
@@ -278,6 +389,20 @@ func runAcceptance(ctx context.Context, git repositoryGit, order gitAssignment, 
 	admin := filepath.Join(adminRoot, "worktrees", filepath.Base(path))
 	branch := "refs/heads/roadmapper/" + order.Revision
 	mainRef := "refs/heads/" + order.Main
+	destination := mainRef
+	current := mainTip
+	if order.Batch != nil {
+		destination = order.Batch.ref(order.Revision)
+		var direct bool
+		current, direct = directRevisionRef(git, destination)
+		if !direct || !batchBasisMatches(git, order, mainTip) {
+			return fail("The private branch or bound predecessor changed.")
+		}
+	}
+	unapplied := current == order.Base
+	if order.Batch != nil {
+		unapplied = current == ""
+	}
 	if order.Repository == path || containsMount(path) || containsMount(adminRoot) {
 		return fail("The revision worktree is not distinct or a mount overlaps Git metadata.")
 	}
@@ -307,13 +432,19 @@ func runAcceptance(ctx context.Context, git repositoryGit, order gitAssignment, 
 		}
 		request.TargetCommit = plan.Commit
 	}
-	if recheck && (!planned || mainTip != plan.Commit || registered || tip != "") {
+	if recheck && (!planned || current != plan.Commit || registered || tip != "") {
+		if order.Batch != nil {
+			return fail("The private ref or revision cleanup no longer matches the recorded candidate.")
+		}
 		return fail("The main ref or revision cleanup no longer matches the recorded acceptance result.")
 	}
-	if mainTip != order.Base && (!planned || mainTip != plan.Commit) {
+	if !unapplied && (!planned || current != plan.Commit) {
+		if order.Batch != nil {
+			return fail("The private branch is occupied by a different commit.")
+		}
 		return fail("The main branch no longer points to the expected base or the saved target commit.")
 	}
-	if !planned || mainTip == order.Base {
+	if !planned || unapplied {
 		dirID, dirOK := identity(path)
 		adminID, adminOK := identity(admin)
 		if !registered || !dirOK || !adminOK || !linkedRevision(ctx, order, order.Revision, path) {
@@ -323,7 +454,8 @@ func runAcceptance(ctx context.Context, git repositoryGit, order gitAssignment, 
 		if detail != "" {
 			return fail(detail)
 		}
-		if tip != head || gitValue(git, "rev-parse", "--verify", mainRef) != mainTip {
+		if tip != head || gitValue(git, "rev-parse", "--verify", mainRef) != mainTip ||
+			(order.Batch != nil && !batchBasisMatches(git, order, mainTip)) {
 			return fail("The revision branch or main branch changed during verification.")
 		}
 		checkedFile := "checked-" + head + "-" + target + ".json"
@@ -335,7 +467,7 @@ func runAcceptance(ctx context.Context, git repositoryGit, order gitAssignment, 
 			return gitResult{Status: "ready", Base: &order.Base, Acceptance: &acceptanceProof{Head: &head, Tree: &tree, TargetTree: &target}}
 		}
 		if request.Head != head || request.Tree != tree || request.TargetTree != target {
-			result := fail("The candidate changed after it was checked. Check the new candidate and repeat the practical test.")
+			result := fail("The candidate changed after it was checked. Repeat the practical test before accepting the new files.")
 			if !planned {
 				result.Status = "stale"
 			}
@@ -348,11 +480,15 @@ func runAcceptance(ctx context.Context, git repositoryGit, order gitAssignment, 
 		} else {
 			var inspected acceptancePlan
 			if loadRecord(journal, checkedFile, &inspected) != nil || inspected != checked {
-				result := fail("The checked worktree identity changed or could not be verified. Check the candidate again.")
+				result := fail("The checked worktree identity changed or could not be verified. Verify the replacement before accepting.")
 				result.Status = "stale"
 				return result
 			}
-			create := git("commit-tree", "--no-gpg-sign", target, "-p", order.Base, "-m", "Accept Roadmapper checkpoint "+order.Revision)
+			message := "Accept Roadmapper checkpoint " + order.Revision
+			if order.Batch != nil {
+				message = "Roadmapper checkpoint " + order.Revision
+			}
+			create := git("commit-tree", "--no-gpg-sign", request.TargetTree, "-p", order.Base, "-m", message)
 			date := strconv.FormatInt(request.AuthorizedAt, 10) + " +0000"
 			create.Env = append(create.Env, "GIT_AUTHOR_NAME=Roadmapper", "GIT_AUTHOR_EMAIL=roadmapper@localhost",
 				"GIT_COMMITTER_NAME=Roadmapper", "GIT_COMMITTER_EMAIL=roadmapper@localhost",
@@ -370,37 +506,27 @@ func runAcceptance(ctx context.Context, git repositoryGit, order gitAssignment, 
 		gitValue(git, "rev-parse", plan.Commit+"^{tree}") != plan.TargetTree {
 		return fail("The saved target is not the verified single commit on the original base.")
 	}
-	if mainTip == order.Base {
+	if unapplied {
 		if detail := advanceMain(ctx, git, entries, order, plan, journal, lock); detail != "" {
 			return fail(detail)
 		}
 	}
-	if detail := verifyAcceptedCheckout(ctx, git, order, plan); detail != "" {
+	if detail := verifyConsolidation(ctx, git, order, plan); detail != "" {
 		return fail(detail)
 	}
 
 	if !recheck && saveRecord(journal, "consolidated.json", plan.Commit) != nil {
-		return fail("The verified main branch update could not be recorded before cleanup.")
+		return fail("The verified destination branch update could not be recorded before cleanup.")
 	}
 
+	// A ref lock never freezes files. Retire the directory by rename, never
+	// recursively unlink it. Even writes through open descriptors survive.
 	if registered {
-		dirID, dirOK := identity(path)
-		adminID, adminOK := identity(admin)
-		if !dirOK || !adminOK || dirID != plan.Worktree || adminID != plan.Admin || tip != plan.Head ||
-			!linkedRevision(ctx, order, order.Revision, path) {
-			return fail("The revision worktree was replaced or changed before cleanup.")
-		}
-		head, tree, target, detail := candidateTrees(ctx, git, path, admin, journal, order)
-		if detail != "" || head != plan.Head || tree != plan.Tree || target != plan.TargetTree {
-			return fail("The revision worktree no longer matches the consolidated candidate; cleanup is blocked.")
-		}
-		remove := git("worktree", "remove", "--force", "--", path)
-		remove.ExtraFiles = []*os.File{lock}
-		if remove.Run() != nil {
-			return fail("Git could not remove the verified revision worktree.")
+		if detail := retireCandidate(ctx, git, order, plan, journal, path, admin, tip, move); detail != "" {
+			return fail(detail)
 		}
 	}
-	if !missing(path) || (!missing(admin) && (recheck || !removeEmptyRevisionAdmin(admin, plan.Admin))) {
+	if !missing(path) || !missing(admin) {
 		return fail("Unexpected files or Git metadata remain at the revision path after cleanup.")
 	}
 	entries, err = listWorktrees(git)
@@ -416,14 +542,58 @@ func runAcceptance(ctx context.Context, git repositoryGit, order gitAssignment, 
 		}
 	}
 	if !exitIs(git("show-ref", "--exists", branch).Run(), 2) {
-		return fail("The final main branch and revision cleanup could not be verified.")
+		return fail("The final destination branch and revision cleanup could not be verified.")
 	}
-	if detail := verifyAcceptedCheckout(ctx, git, order, plan); detail != "" {
+	if detail := verifyConsolidation(ctx, git, order, plan); detail != "" {
 		return fail(detail)
 	}
 	result := fail("")
 	result.Status, result.Detail = "completed", nil
 	return result
+}
+
+func retireCandidate(ctx context.Context, git repositoryGit, order gitAssignment, plan acceptancePlan, journal, path, admin, tip string, move func(string, string) error) string {
+	destination := "Main has the authorized tree."
+	if order.Batch != nil {
+		destination = "The private branch has the verified tree."
+	}
+	archive := filepath.Join(order.Workspace, ".retained-"+filepath.Base(path))
+	files := filepath.Join(archive, "files")
+	metadata := filepath.Join(order.Repository, ".git", filepath.Base(archive))
+	matches := func(dir string) bool {
+		id, ok := identity(dir)
+		adminID, valid := identity(admin)
+		if !ok || !valid || id != plan.Worktree || adminID != plan.Admin || tip != plan.Head {
+			return false
+		}
+		head, tree, target, detail := candidateTrees(ctx, git, dir, admin, journal, order)
+		return detail == "" && head == plan.Head && tree == plan.Tree && target == plan.TargetTree
+	}
+	if !missing(path) {
+		if !linkedRevision(ctx, order, order.Revision, path) || !matches(path) {
+			return destination + " The changed revision worktree was retained; restore the checked candidate before retrying."
+		}
+		if err := os.Mkdir(archive, 0700); err != nil && !os.IsExist(err) {
+			return "The private revision archive could not be created."
+		}
+	}
+	info, err := os.Lstat(archive)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return "Missing or unsafe private revision archive."
+	}
+	if !missing(path) && (!missing(files) || move(path, files) != nil) {
+		return "The revision worktree could not be moved into private retention."
+	}
+	if !missing(path) || !matches(files) {
+		return destination + " Check retained files in " + filepath.Base(archive) + "/files and restore the checked candidate before retrying."
+	}
+	if syncDirectory(archive) != nil || syncDirectory(order.Workspace) != nil || !missing(metadata) || move(admin, metadata) != nil {
+		return "The worktree is retained but its Git registration could not be retired."
+	}
+	if syncDirectory(filepath.Dir(admin)) != nil || syncDirectory(filepath.Dir(metadata)) != nil {
+		return "The retired Git registration could not be synchronized."
+	}
+	return ""
 }
 
 func verifyAcceptedCheckout(ctx context.Context, git repositoryGit, order gitAssignment, plan acceptancePlan) string {
@@ -479,10 +649,16 @@ func overlapping(a, b []string) bool {
 // guards worktree files, including untracked paths. It never uses --reset.
 func advanceMain(ctx context.Context, git repositoryGit, entries []worktreeEntry, order gitAssignment, plan acceptancePlan, journal string, lock *os.File) string {
 	mainRef := "refs/heads/" + order.Main
+	destination := mainRef
+	staging := order.Batch != nil && len(order.Batch.Chain) == 0
+	integrating := order.Batch != nil && !staging
+	if staging {
+		destination = order.Batch.ref(order.Revision)
+	}
 	var checkout string
 	for _, entry := range entries {
-		if entry.Branch == mainRef {
-			if checkout != "" || entry.Path != order.Repository || entry.Locked {
+		if entry.Branch == destination {
+			if staging || checkout != "" || entry.Path != order.Repository || entry.Locked {
 				return "The main branch is checked out in another or locked worktree."
 			}
 			checkout = entry.Path
@@ -507,10 +683,49 @@ func advanceMain(ctx context.Context, git repositoryGit, entries []worktreeEntry
 		_, err := fmt.Fprintln(input, command)
 		return err == nil && scanner.Scan() && scanner.Text() == expected
 	}
-	if !send("start", "start: ok") ||
-		!send("update "+mainRef+" "+plan.Commit+" "+order.Base+"\nprepare", "prepare: ok") {
-		return "The expected main ref changed or is locked; the checked-out files were not updated."
+	// Verify the source refs in the transaction before changing any checkout files.
+	commands := []string{"verify refs/heads/roadmapper/" + order.Revision + " " + plan.Head}
+	update := "update " + destination + " " + plan.Commit + " " + order.Base
+	if staging {
+		commands = append(commands, "verify "+mainRef+" "+order.Batch.MainBase)
+		for _, entry := range order.Batch.Prefix {
+			commands = append(commands, "verify "+order.Batch.ref(entry.Revision)+" "+entry.Commit)
+		}
+		update = "create " + destination + " " + plan.Commit
 	}
+	if integrating {
+		commands = nil
+		for _, entry := range order.Batch.Chain {
+			commands = append(commands, "verify "+order.Batch.ref(entry.Revision)+" "+entry.Commit)
+		}
+	}
+	commands = append(commands, update, "prepare")
+	if !send("start", "start: ok") || !send(strings.Join(commands, "\n"), "prepare: ok") {
+		if order.Batch != nil {
+			return "An expected Git ref changed or is locked."
+		}
+		return "The expected main ref changed or is locked, or the revision ref moved or is locked."
+	}
+	if !integrating {
+		path := filepath.Join(order.Workspace, "roadmapper-"+order.Revision)
+		common := filepath.Join(order.Repository, ".git")
+		admin := filepath.Join(common, "worktrees", filepath.Base(path))
+		if !linkedRevision(ctx, order, order.Revision, path) {
+			return "The revision worktree link changed before consolidation."
+		}
+		head, tree, target, detail := candidateTrees(ctx, git, path, admin, journal, order)
+		if detail != "" {
+			return detail
+		}
+		repoID, repoOK := identity(common)
+		dirID, dirOK := identity(path)
+		adminID, adminOK := identity(admin)
+		if !repoOK || !dirOK || !adminOK || repoID != plan.Repository || dirID != plan.Worktree || adminID != plan.Admin ||
+			head != plan.Head || tree != plan.Tree || target != plan.TargetTree {
+			return "The revision worktree or candidate changed before consolidation. Restore the checked candidate to retry."
+		}
+	}
+
 	if checkout != "" {
 		worktree := func(args ...string) *exec.Cmd { return gitCommand(ctx, checkout, args...) }
 		if gitValue(worktree, "symbolic-ref", "--quiet", "HEAD") != mainRef || !supportedIndex(worktree) ||

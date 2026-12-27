@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"os"
@@ -50,7 +51,36 @@ const (
 	workspaceGitReadBatch  = 128
 )
 
+// Timestamps can coincide even after an in-place rewrite and Chtimes.
+// Stream only the pinned regular file, bounded by its scanned size and the
+// workspace check deadline. Binary Git objects must be compared byte-for-byte.
+func gitFileDigest(ctx context.Context, pinned *os.File, expected os.FileInfo) ([sha256.Size]byte, bool) {
+	var digest [sha256.Size]byte
+	file, err := os.Open(descriptorPath(pinned))
+	if err != nil {
+		return digest, false
+	}
+	defer file.Close()
+	hash := sha256.New()
+	var buf [32768]byte
+	for remaining := expected.Size(); remaining > 0; {
+		if ctx.Err() != nil {
+			return digest, false
+		}
+		n, err := file.Read(buf[:min(remaining, int64(len(buf)))])
+		if err != nil || n == 0 {
+			return digest, false
+		}
+		hash.Write(buf[:n])
+		remaining -= int64(n)
+	}
+	info, err := file.Stat()
+	hash.Sum(digest[:0])
+	return digest, err == nil && sameGitEntry(expected, info) && ctx.Err() == nil
+}
+
 type workspaceGitTreeEntry struct {
+	digest   [sha256.Size]byte
 	name     string
 	info     os.FileInfo
 	children []workspaceGitTreeEntry
@@ -108,7 +138,9 @@ func readWorkspaceGitDirectory(ctx context.Context, directory *os.File, expected
 		info, err := child.Stat()
 		entry := workspaceGitTreeEntry{name: name, info: info}
 		safe := err == nil && info.Mode().IsRegular()
-		if err == nil && info.IsDir() {
+		if safe {
+			entry.digest, safe = gitFileDigest(ctx, child, info)
+		} else if err == nil && info.IsDir() {
 			entry.children, safe = readWorkspaceGitDirectory(ctx, child, info, path, depth+1, remaining)
 		}
 		child.Close()
@@ -132,7 +164,8 @@ func (entry workspaceGitTreeEntry) matches(ctx context.Context, file *os.File) b
 		return false
 	}
 	if !entry.info.IsDir() {
-		return true
+		digest, ok := gitFileDigest(ctx, file, entry.info)
+		return ok && digest == entry.digest
 	}
 	// Compare the names as well as the stamps, so even a new entry with
 	// indistinguishable directory timestamps invalidates the first scan.
@@ -277,8 +310,20 @@ func verifyWorkspaceGit(ctx context.Context, checkout, metadata *os.File) string
 	if !tree.matches(ctx, metadata) {
 		return "check_failed"
 	}
+	// The parsed bytes predate the tree scan. Recheck them at the final
+	// identity check even when a rewrite left all timestamps unchanged.
 	for _, entry := range entries {
-		if !gitEntryMatches(metadata, entry.name, entry.info) {
+		if entry.limit > 0 {
+			file, err := pinChild(metadata, entry.name)
+			if err != nil {
+				return "check_failed"
+			}
+			data, ok := readPinnedGitFile(file, entry.info, entry.limit)
+			file.Close()
+			if !ok || !bytes.Equal(data, entry.data) {
+				return "check_failed"
+			}
+		} else if !gitEntryMatches(metadata, entry.name, entry.info) {
 			return "check_failed"
 		}
 	}

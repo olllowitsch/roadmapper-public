@@ -1,5 +1,4 @@
-import { DatabaseError } from 'pg';
-import { agentDigest, agentToken, insertAgent, validateAgentIdentity, writeAgentProvisioning } from './agents.js';
+import { changeAgent, agentDigest, agentToken, insertAgent, validateAgentIdentity, writeAgentProvisioning } from './agents.js';
 import { AgentProvisioningError, reportAgentProvisioningFailure } from './agent-provisioning-diagnostics.js';
 import { validateId } from './projects.js';
 
@@ -38,26 +37,8 @@ async function run(): Promise<void> {
     await writeAgentProvisioning('registration_write_failed', async client => {
       if (!await insertAgent(client, id, identity, digest)) throw new AgentProvisioningError('identity_conflict');
     });
-  } else if (action === 'rotate') {
-    const digest = await readDigest();
-    await writeAgentProvisioning('rotation_write_failed', async client => {
-      try {
-        const result = await client.query(
-          'UPDATE public.agents SET token_sha256 = $2, enabled = true, last_seen_at = NULL WHERE id = $1 AND token_sha256 <> $2',
-          [id, digest]);
-        if (!result.rowCount) throw new AgentProvisioningError('rotation_conflict');
-      } catch (error) {
-        if (error instanceof DatabaseError && error.code === '23505' && error.constraint === 'agents_token_sha256_key') {
-          throw new AgentProvisioningError('rotation_conflict');
-        }
-        throw error;
-      }
-    });
   } else {
-    await writeAgentProvisioning('disable_write_failed', async client => {
-      const { rowCount } = await client.query('UPDATE public.agents SET enabled = false WHERE id = $1', [id]);
-      if (!rowCount) throw new AgentProvisioningError('agent_missing');
-    });
+    await changeAgent(id, action === 'rotate' ? await readDigest() : null);
   }
   console.log('Agent provisioning updated.');
 }

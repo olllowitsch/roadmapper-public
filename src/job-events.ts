@@ -12,7 +12,7 @@ export async function jobEvents(
   const close = () => stop.abort();
   response.once('close', close);
   try {
-    let current = await getJobs(project, revision, job);
+    let current = await getJobs(project, revision, job, true);
     if (!await authorized() || stop.signal.aborted) {
       response.writeHead(401).end();
       return;
@@ -51,7 +51,7 @@ export async function jobEvents(
         lastWrite = performance.now();
       }
       await delay(job ? 350 : 650, undefined, { signal: stop.signal });
-      current = await getJobs(project, revision, job);
+      current = await getJobs(project, revision, job, true);
       if (!await authorized()) break;
     }
   } catch (error) {

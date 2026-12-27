@@ -1,3 +1,5 @@
+import { parseExecutionReadiness, readExecutionReadiness } from './execution-readiness.js';
+import { capabilities } from './executors.js';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import type { Client } from 'pg';
@@ -68,7 +70,7 @@ function readCodex(value: unknown, receivedAt: Date | null, now: Date) {
 }
 
 function parseHealth(value: unknown) {
-  const { cpu_percent, memory_total, memory_available, disks, age_ms, storage, codex } = record(value);
+  const { cpu_percent, memory_total, memory_available, disks, age_ms, storage, codex, execution_readiness } = record(value);
   const memory = capacity(memory_total, memory_available);
   const filesystems: Disk[] = [];
   if (Array.isArray(disks) && disks.length <= targets.length) {
@@ -89,6 +91,7 @@ function parseHealth(value: unknown) {
     .filter(([path, value]) => path.startsWith('/') && path.length <= 2048 && bytes(value) !== null));
   return {
     codex: parseCodex(codex),
+    execution_readiness: parseExecutionReadiness(execution_readiness),
     storage: { spool_bytes: bytes(measurements.spool_bytes), workspaces },
     age: typeof age_ms === 'number' && Number.isInteger(age_ms) && age_ms >= 0 && age_ms < 20_000 ? age_ms : null,
     cpu: typeof cpu_percent === 'number' && cpu_percent >= 0 && cpu_percent <= 100 ? cpu_percent : null,
@@ -104,16 +107,27 @@ export async function saveHealth(client: Client, id: string, version: string, va
   try {
     // Limit contention with the optional health table independently of job processing.
     await client.query("SET LOCAL lock_timeout = '50ms'; SET LOCAL statement_timeout = '250ms'");
-    await client.query(`
+    if (parsed.age === null && parsed.execution_readiness.length) {
+      await client.query(`
+        INSERT INTO public.agent_health (agent_id, observed_at, disk_info, system_info) VALUES ($1, transaction_timestamp(), '[]'::jsonb,
+          jsonb_build_object('execution_readiness',$2::jsonb,'execution_received_at',transaction_timestamp(),'execution_agent_version',$3::text))
+        ON CONFLICT (agent_id) DO UPDATE SET system_info = coalesce(agent_health.system_info, '{}'::jsonb) || EXCLUDED.system_info`,
+      [id, JSON.stringify(parsed.execution_readiness), version]);
+    } else await client.query(`
       INSERT INTO public.agent_health (agent_id, observed_at, cpu_percent, memory_total, memory_available, disk_info, system_info)
-      VALUES ($1, transaction_timestamp() - $2::integer * interval '1 millisecond', $3, $4, $5, $6, $7)
+      VALUES ($1, transaction_timestamp() - $2::integer * interval '1 millisecond', $3, $4, $5, $6,
+        $7::jsonb || CASE WHEN $8::jsonb = '[]'::jsonb THEN '{}'::jsonb ELSE
+          jsonb_build_object('execution_readiness',$8::jsonb,'execution_received_at',transaction_timestamp(),'execution_agent_version',$9::text) END)
       ON CONFLICT (agent_id) DO UPDATE SET observed_at = EXCLUDED.observed_at, cpu_percent = EXCLUDED.cpu_percent,
         memory_total = EXCLUDED.memory_total, memory_available = EXCLUDED.memory_available,
-        disk_info = EXCLUDED.disk_info, system_info = EXCLUDED.system_info
+        disk_info = EXCLUDED.disk_info, system_info = jsonb_strip_nulls(jsonb_build_object(
+          'execution_readiness',agent_health.system_info->'execution_readiness',
+          'execution_received_at',agent_health.system_info->'execution_received_at',
+          'execution_agent_version',agent_health.system_info->'execution_agent_version')) || EXCLUDED.system_info
       WHERE agent_health.observed_at <= EXCLUDED.observed_at`,
     [id, sample.age ?? 0, sample.cpu, sample.memory.total, sample.memory.available,
       JSON.stringify(sample.filesystems), { agent_version: version, scope: 'linux_agent_view', storage: sample.storage, codex: sample.codex,
-        health_age_ms: sample.age ?? 0 }]);
+        health_age_ms: sample.age ?? 0 }, JSON.stringify(parsed.execution_readiness), version]);
     await client.query('SET LOCAL statement_timeout = DEFAULT; SET LOCAL lock_timeout = DEFAULT');
   } catch {
     // A missing schema or a failed observation must leave the authenticated pull usable.
@@ -138,19 +152,27 @@ export function worstHealth(statuses: HealthStatus[]): HealthStatus {
 }
 
 type HostRow = {
+  administrative_test_capability: boolean | null;
+  executors: import('./executors.js').Matrix;
   id: string; name: string; hostname: string; agent_version: string;
-  last_seen_at: Date | null; enabled: boolean; online: boolean; observed_at: Date | null; current: boolean;
+  last_seen_at: Date | null; enabled: boolean; online: boolean; heartbeat_fresh: boolean; observed_at: Date | null; current: boolean;
   cpu_percent: number | null; memory_total: string | null; memory_available: string | null;
   disk_info: Disk[] | null; project_host: boolean;
   codex: unknown; health_age_ms: unknown; read_at: Date;
+  execution_readiness: unknown; execution_received_at: string | null; execution_agent_version: string | null;
 };
 
 export async function readHostHealth(client: Client, projectId?: string, onlyProject = false, observedAt?: Date) {
   const { rows } = await client.query<HostRow>(`
     WITH observation AS (SELECT COALESCE($3::timestamptz, statement_timestamp()) AS at)
-    SELECT a.id, a.name, a.hostname, a.agent_version, a.enabled, a.last_seen_at,
+    SELECT a.id, a.name, a.hostname, a.agent_version, a.executors, a.enabled, a.last_seen_at,
+      (to_jsonb(a)->>'administrative_test_capability')::boolean AS administrative_test_capability,
       COALESCE(a.enabled AND a.last_seen_at > observation.at - interval '30 seconds', false) AS online,
+      COALESCE(a.last_seen_at > observation.at - interval '30 seconds', false) AS heartbeat_fresh,
       h.observed_at, h.cpu_percent, h.memory_total, h.memory_available, h.disk_info,
+      h.system_info->'execution_readiness' AS execution_readiness,
+      h.system_info->>'execution_received_at' AS execution_received_at,
+      h.system_info->>'execution_agent_version' AS execution_agent_version,
       h.system_info->'codex' AS codex, h.system_info->'health_age_ms' AS health_age_ms, observation.at AS read_at,
       COALESCE(a.enabled AND a.last_seen_at > observation.at - interval '30 seconds'
         AND h.observed_at > observation.at - interval '30 seconds' AND h.observed_at <= observation.at
@@ -161,7 +183,7 @@ export async function readHostHealth(client: Client, projectId?: string, onlyPro
     WHERE NOT $2::boolean OR EXISTS (SELECT 1 FROM public.workspaces w WHERE w.project_id = $1 AND w.agent_id = a.id)
     ORDER BY a.name, a.hostname, a.id`,
   [projectId ?? null, onlyProject, observedAt ?? null]);
-  return rows.map(({ current, cpu_percent, memory_total, memory_available, disk_info, codex, health_age_ms, read_at, ...host }) => {
+  return rows.map(({ current, cpu_percent, memory_total, memory_available, disk_info, codex, health_age_ms, read_at, execution_readiness, execution_received_at, execution_agent_version, ...host }) => {
     const cpu = current ? cpu_percent : null;
     const memory = capacity(memory_total === null || !current ? null : Number(memory_total),
       memory_available === null || !current ? null : Number(memory_available));
@@ -174,8 +196,11 @@ export async function readHostHealth(client: Client, projectId?: string, onlyPro
     ]);
     const receivedAt = current && host.observed_at && typeof health_age_ms === 'number' && health_age_ms >= 0 &&
       health_age_ms < 20_000 ? new Date(+host.observed_at + health_age_ms) : null;
-    return { ...host, current, cpu_percent: cpu, memory, disks, missing_disks, status,
-      codex_readiness: readCodex(codex, receivedAt, read_at) };
+    const readiness = readExecutionReadiness(execution_readiness, execution_received_at ? new Date(execution_received_at) : null,
+      read_at, host.online && execution_agent_version === host.agent_version);
+    return { ...host, executors: capabilities.safeParse(host.executors).data ?? [], current, cpu_percent: cpu, memory, disks, missing_disks, status,
+      codex_readiness: readCodex(codex, receivedAt, read_at),
+      execution_readiness: { status: readiness.length ? 'Observed' as const : 'Unknown' as const, profiles: readiness } };
   });
 }
 

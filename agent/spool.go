@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -98,7 +100,13 @@ func saveRecord(dir, name string, value any) error {
 		return err
 	}
 	defer os.Remove(file.Name())
-	err = json.NewEncoder(file).Encode(value)
+	// The validated job is already bounded by the pull envelope. Re-encoding
+	// can expand HTML characters and Unicode separators beyond maxCodeOrder.
+	if order, ok := value.(json.RawMessage); ok && name == "order.json" {
+		_, err = file.Write(order)
+	} else {
+		err = json.NewEncoder(file).Encode(value)
+	}
 	if err == nil {
 		err = file.Sync()
 	}
@@ -112,17 +120,62 @@ func saveRecord(dir, name string, value any) error {
 	return syncDirectory(dir)
 }
 
-// An existing job directory always prevents a new start, even if a record
-// could not be finished before the previous agent stopped.
-func (s *spool) record(job assignment) (string, error) {
-	dir := filepath.Join(s.path, job.ID)
-	if err := os.Mkdir(dir, 0o700); err != nil {
+// The pull loop is the only publisher and holds the spool lock. Recovery
+// and supervisors only consume UUID directories, never staging directories.
+const incomingPrefix = ".incoming-"
+
+func (s *spool) publish(id, name string, value any, resumeEmpty bool) (string, error) {
+	dir := filepath.Join(s.path, id)
+	if !missing(dir) {
+		// Pre-upgrade agents could leave the final directory empty or
+		// containing only an interrupted write. Never replace a record.
+		if resumeEmpty && onlySpoolRecords(dir) {
+			if err := syncDirectory(s.path); err != nil {
+				return "", err
+			}
+			return dir, saveRecord(dir, name, value)
+		}
+		return "", os.ErrExist
+	}
+	stage := filepath.Join(s.path, incomingPrefix+id)
+	if err := os.Mkdir(stage, 0o700); err != nil {
 		return "", err
 	}
-	if err := syncDirectory(s.path); err != nil {
+	defer os.RemoveAll(stage)
+	if err := saveRecord(stage, name, value); err != nil {
 		return "", err
 	}
-	return dir, saveRecord(dir, "order.json", job)
+	if err := os.Rename(stage, dir); err != nil {
+		return "", err
+	}
+	return dir, syncDirectory(s.path)
+}
+
+var spoolTemporary = regexp.MustCompile(`^\.write-[0-9]+$`)
+
+// Unknown files, symlinks and any evidence of a possible spawn fail closed.
+func onlySpoolRecords(dir string, allowed ...string) bool {
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || (!slices.Contains(allowed, entry.Name()) && !spoolTemporary.MatchString(entry.Name())) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *spool) record(reply pullReply) (string, error) {
+	if len(reply.Order) == 0 || len(reply.Order) > maxCodeOrder {
+		return "", errors.New("invalid job order size")
+	}
+	return s.publish(reply.Job.ID, "order.json", reply.Order, reply.Job.codePackage() != nil)
 }
 
 func loadRecord(dir, name string, value any) error {

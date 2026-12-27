@@ -1,5 +1,10 @@
+import { mountBacklog } from './backlog-ui.mjs';
+import { mountDashboard } from './dashboard-ui.mjs';
+import type { Project } from './projects.js';
+import { mountQuota } from './quota-ui.mjs';
 import { AppShell, AppTabHost, PanelLayout } from '@brosoft/ui/layout';
-import { DataGrid } from '@brosoft/ui/grid';
+import { DataGrid } from './grid-aggregates.mjs';
+import { type DataGridColumn } from '@brosoft/ui/grid';
 import type { StatusSeverity } from '@brosoft/ui/layout';
 import type { Status } from './ui-page.js';
 import type { InstallationBuild } from './installation-build.js';
@@ -8,34 +13,68 @@ import { mountContexts } from './context-ui.mjs';
 import { mountAgents, mountWorkspaces } from './agents-ui.mjs';
 import { mountHealth } from './health-ui.mjs';
 import { mountRoadmap } from './roadmap-ui.mjs';
-import { readPreference, writePreference } from './ui-storage.mjs';
+import { cleanSharedGridFilters, gridPreferences, readPreference, writePreference } from './ui-storage.mjs';
+
+cleanSharedGridFilters();
 
 const caption = document.querySelector<HTMLElement>('#instance-caption')!;
 const settings = document.querySelector<HTMLDialogElement>('#settings-dialog')!;
 const settingsForm = settings.querySelector<HTMLFormElement>('form')!;
 const settingsName = settings.querySelector<HTMLInputElement>('#instance-name')!;
+const settingsReserve = settings.querySelector<HTMLInputElement>('#weekly-reserve-percent')!;
+const settingsReserveLabel = settings.querySelector<HTMLElement>('#weekly-reserve-setting')!;
 const settingsError = settings.querySelector<HTMLElement>('#settings-error')!;
 const settingsSave = settings.querySelector<HTMLButtonElement>('[type="submit"]')!;
 const settingsClose = settings.querySelector<HTMLButtonElement>('#settings-close')!;
 
-document.querySelector('#settings-open')!.addEventListener('click', () => {
+let settingsLoad: AbortController | undefined;
+document.querySelector('#settings-open')!.addEventListener('click', async () => {
+  settingsLoad?.abort();
+  const load = settingsLoad = new AbortController();
   settingsName.value = caption.textContent!;
+  settingsSave.disabled = settingsName.readOnly = true;
+  settingsReserveLabel.hidden = settingsReserve.disabled = true;
   settingsError.textContent = '';
   settings.showModal();
+  try {
+    const response = await fetch('/api/settings', {
+      signal: AbortSignal.any([load.signal, AbortSignal.timeout(8000)]),
+    });
+    if (!response.ok) throw new Error();
+    const body = await response.json();
+    if (load.signal.aborted) return;
+    settingsName.defaultValue = settingsName.value = body.instance_name;
+    if (body.weekly_reserve_percent !== null) {
+      settingsReserve.defaultValue = settingsReserve.value = String(body.weekly_reserve_percent);
+      settingsReserveLabel.hidden = settingsReserve.disabled = false;
+    }
+    settingsSave.disabled = settingsName.readOnly = false;
+  } catch {
+    if (!load.signal.aborted) settingsError.textContent = 'Could not load instance settings. Reopen Settings to retry.';
+  }
 });
 settingsClose.addEventListener('click', () => settings.close());
+settings.addEventListener('close', () => { if (!settings.open) settingsLoad?.abort(); });
 settings.addEventListener('cancel', (event) => {
-  if (settingsSave.disabled) event.preventDefault();
+  if (settingsClose.disabled) event.preventDefault();
 });
 settingsForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   if (settingsSave.disabled) return;
-  settingsName.readOnly = settingsSave.disabled = settingsClose.disabled = true;
+  const fields: { instance_name?: string; weekly_reserve_percent?: number } = {};
+  if (settingsName.value !== settingsName.defaultValue) fields.instance_name = settingsName.value;
+  if (!settingsReserve.disabled && settingsReserve.value !== settingsReserve.defaultValue)
+    fields.weekly_reserve_percent = settingsReserve.valueAsNumber;
+  if (Object.keys(fields).length === 0) {
+    settings.close();
+    return;
+  }
+  settingsName.readOnly = settingsReserve.readOnly = settingsSave.disabled = settingsClose.disabled = true;
   try {
     const response = await fetch('/api/settings', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ instance_name: settingsName.value }),
+      body: JSON.stringify(fields),
       signal: AbortSignal.timeout(10_000),
     });
     if (response.status === 401) {
@@ -56,7 +95,7 @@ settingsForm.addEventListener('submit', async (event) => {
   } catch {
     settingsError.textContent = 'Could not save instance settings. Try again.';
   } finally {
-    settingsName.readOnly = settingsSave.disabled = settingsClose.disabled = false;
+    settingsName.readOnly = settingsReserve.readOnly = settingsSave.disabled = settingsClose.disabled = false;
   }
 });
 
@@ -69,6 +108,7 @@ let message = status.querySelector<HTMLElement>('[data-dapp-status-message]')!.t
 
 const shell = new AppShell({ locale: 'en-GB' }).mount('.dapp-shell');
 shell.status.set({ severity, message });
+mountQuota();
 
 const splitterSize = 6;
 const installationMinWidth = 140;
@@ -122,9 +162,28 @@ const tabs = new AppTabHost({
       id: 'sample',
       route: '/',
       mount({ panel }) {
-        const grid = new DataGrid({
+        type Sample = { name: string; status: string; severity: string };
+        const columns: DataGridColumn<Sample>[] = [
+          { key: 'name', caption: 'Item', sortable: true, width: 130 },
+          {
+            key: 'status', caption: 'Status', width: 146,
+            render({ row }) {
+              const cell = document.createElement('span');
+              const icon = document.createElement('span');
+              icon.className = 'status-icon';
+              icon.dataset.severity = row.severity;
+              icon.setAttribute('aria-hidden', 'true');
+              cell.append(icon, row.status);
+              return cell;
+            },
+          },
+        ];
+        const grid: DataGrid<Sample> = new DataGrid<Sample>({
+          ...gridPreferences({ name: 'sample' }, columns, () => grid.getState().filterInputs),
+          columns,
           target: panel,
           caption: 'Sample data',
+          aggregates: { name: { initial: 'COUNT', choices: ['COUNT'], read: () => ({ value: 1n }) } },
           rowKey: 'name',
           selection: 'single',
           paging: false,
@@ -134,27 +193,13 @@ const tabs = new AppTabHost({
             { name: 'Sample B', status: 'Pending', severity: 'warning' },
             { name: 'Sample C', status: 'Unavailable', severity: 'error' },
           ],
-          columns: [
-            { key: 'name', caption: 'Item', sortable: true, width: 130 },
-            {
-              key: 'status', caption: 'Status', width: 146,
-              render({ row }) {
-                const cell = document.createElement('span');
-                const icon = document.createElement('span');
-                icon.className = 'status-icon';
-                icon.dataset.severity = row.severity;
-                icon.setAttribute('aria-hidden', 'true');
-                cell.append(icon, row.status);
-                return cell;
-              },
-            },
-          ],
         });
         grid.render();
         return { onDestroy: () => grid.destroy() };
       },
     },
     { id: 'projects', route: '/', mount() {} },
+    { id: 'backlog', route: '/', mount() {} },
     { id: 'context', route: '/', mount() {} },
     { id: 'roadmap', route: '/', mount() {} },
     { id: 'workspaces', route: '/', mount() {} },
@@ -199,27 +244,72 @@ const workspacesTab = tablist.querySelector<HTMLButtonElement>('#workspaces-tab'
 const agentsTab = tablist.querySelector<HTMLButtonElement>('#agents-tab')!;
 const selectWorkspaceProject = mountWorkspaces();
 mountAgents(agentsTab);
+const backlogTab = tablist.querySelector<HTMLButtonElement>('#backlog-tab')!;
+const selectBacklogProject = mountBacklog();
 const selectContextProject = mountContexts();
 const selectRoadmapProject = mountRoadmap(() => {
   if (roadmapTab.getAttribute('aria-selected') !== 'true') void activate(roadmapTab);
 });
 const systemTab = tablist.querySelector<HTMLButtonElement>('#system-tab')!;
-const selectHealthProject = mountHealth(() => { void activate(systemTab); });
+const pages = document.querySelector<HTMLSelectElement>('#pages')!;
+let selectedProject: Project | undefined;
+const selectHealthProject = mountHealth(() => {
+  if (pages.value === 'projects') void activate(systemTab);
+  else navigate('health');
+});
 const healthScope = document.querySelector<HTMLSelectElement>('#health-scope')!;
-mountProjects((project) => {
-  const viewTabs = [contextTab, roadmapTab, workspacesTab, agentsTab];
+const openProject = mountProjects((project) => {
+  const viewTabs = [contextTab, backlogTab, roadmapTab, workspacesTab, agentsTab];
   if (healthScope.value === 'project') viewTabs.push(systemTab);
   if (!project || !viewTabs.some((tab) => tab.getAttribute('aria-selected') === 'true')) {
     void activate(projectsTab);
   }
-}, (project) => {
-  selectHealthProject(project);
+}, (project, target) => {
+  selectedProject = project;
+  selectHealthProject(pages.value === 'projects' ? project : undefined);
   selectWorkspaceProject(project);
+  selectBacklogProject(project);
   selectContextProject(project);
-  selectRoadmapProject(project);
+  selectRoadmapProject(project, target);
 });
 
+const showDashboard = mountDashboard(async (id, signal, target) => {
+  await openProject(id, signal, target);
+  navigate('projects', target ? roadmapTab : projectsTab);
+});
+
+function navigate(page: string, tab?: HTMLButtonElement) {
+  pages.value = page;
+  shell.workspace.hidden = page === 'dashboard';
+  shell.workspace.classList.toggle('global-detail', page === 'agents' || page === 'health');
+  showDashboard(page === 'dashboard');
+  selectHealthProject(page === 'projects' ? selectedProject : undefined);
+  if (page === 'health') {
+    healthScope.value = 'global';
+    healthScope.dispatchEvent(new Event('change'));
+    void activate(systemTab);
+  } else if (page === 'agents') void activate(agentsTab);
+  else if (page === 'projects') void activate(tab ?? projectsTab);
+}
+pages.addEventListener('change', () => navigate(pages.value));
+
 const headerBuild = document.querySelector<HTMLElement>('#installation-version')!;
+const buildId = document.querySelector<HTMLButtonElement>('#build-id')!;
+const buildFeedback = document.querySelector<HTMLElement>('#build-feedback')!;
+let feedbackTimer: number | undefined;
+buildId.addEventListener('click', async () => {
+  const id = buildId.textContent;
+  if (!id) return;
+  try {
+    await navigator.clipboard.writeText(id);
+    buildFeedback.textContent = 'Build ID copied.';
+  } catch {
+    buildFeedback.textContent = 'Could not copy build ID.';
+  }
+  window.clearTimeout(feedbackTimer);
+  feedbackTimer = window.setTimeout(() => { buildFeedback.textContent = ''; }, 2500);
+});
+
 const [databaseValue, migrationsValue] = document.querySelectorAll<HTMLElement>('#central-status dd');
 
 function updateStatus(value: HTMLElement, state: Status): void {
@@ -238,6 +328,13 @@ async function pollStatus(): Promise<void> {
     if (headerBuild.textContent !== buildLabel) headerBuild.textContent = buildLabel;
     if (installationBuild?.builtAt) headerBuild.title = 'Built ' + installationBuild.builtAt;
     else headerBuild.removeAttribute('title');
+    const id = installationBuild?.buildId ?? '';
+    if (buildId.textContent !== id) buildId.textContent = id;
+    buildId.hidden = !id;
+    const tooltip = [installationBuild?.commit, installationBuild?.builtAt, installationBuild?.installedCheckpoint]
+      .filter(Boolean).join('\n');
+    if (tooltip) buildId.title = tooltip;
+    else buildId.removeAttribute('title');
     updateStatus(databaseValue, database);
     updateStatus(migrationsValue, migrations);
     if (summary !== message) {

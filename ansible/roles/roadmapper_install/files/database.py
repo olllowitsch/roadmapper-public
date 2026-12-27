@@ -12,12 +12,26 @@ import uuid
 
 from host import CONFIG, PREFIX, STATE, atomic, call, exists, local_agent_files, read_password, require
 
+from release_version import check_migrations, migration_history
+
 PG_ROOT = Path("/usr/lib/postgresql")
 DB = "roadmapper"
 OWNER = "roadmapper_owner"
 WEB = "roadmapper-web"
 PARAMETERS = ("log_error_verbosity", "log_parameter_max_length", "log_parameter_max_length_on_error")
-MIGRATION_ACL_TABLES = "'instance_settings', 'mcp_workspace_requests'"
+MIGRATION_TABLE_GRANTS = {
+    "agent_events": ("INSERT",),
+    "backlog_revisions": ("INSERT", "SELECT"),
+    "codex_quota_snapshots": ("INSERT", "SELECT"),
+    "codex_quota_windows": ("INSERT", "SELECT"),
+    "mcp_workspace_requests": ("INSERT", "SELECT"),
+    "milestone_fixes_findings": ("INSERT", "SELECT"),
+    "milestone_review_findings": ("INSERT", "SELECT"),
+    "quota_source_stops": ("INSERT", "SELECT", "UPDATE"),
+    "roadmap_planning_decisions": ("INSERT", "SELECT"),
+    "roadmap_planning_reviews": ("INSERT", "SELECT"),
+}
+MIGRATION_ACL_TABLES = ", ".join(f"'{name}'" for name in (*MIGRATION_TABLE_GRANTS, "instance_settings"))
 
 
 class Database:
@@ -153,20 +167,41 @@ class Database:
             return []
         return self.rows("SELECT version || '|' || name FROM public.schema_migrations ORDER BY version").splitlines()
 
-    def migrate(self):
-        migrations = sorted((self.release / "migrations").glob("*.sql"))
-        expected = [f"{i}|{file.name}" for i, file in enumerate(migrations, 1)]
+    def check_schema(self, *, allow_empty=False):
         history = self.migration_history()
-        if not history:
-            require(self.rows("""SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace""") == "0",
+        if not history and allow_empty:
+            require(self.rows("SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace") == "0",
                     "Roadmapper database contains objects without a migration history.")
-            self.backup()
-            call(*self.command(self.release / "bin/node", self.release / "dist/migrate.js", owner=True))
-            self.change()
-        require(expected and self.migration_history() == expected, "Unexpected schema history. Use the update procedure.")
+            return False
+        require(history == migration_history(), "Unexpected schema history. Exact schema 061 is required.")
         require(self.rows(f"""SELECT bool_and(pg_get_userbyid(relowner) = '{OWNER}') FROM pg_class
             WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'S')""") == "t",
                 "Application tables or sequences have an unexpected owner.")
+        self.check_migration_acl()
+        return True
+
+    def install_preflight(self):
+        require(not any(exists(path) for path in (self.cfg / "update-pending.json", self.state / "restore-pending.json")),
+                "A pending update or restore requires recovery before installation.")
+        self.preflight(require_reservation=True)
+        marker = self.cfg / "database-id"
+        if not exists(marker):
+            return
+        roles = self.admin(f"SELECT count(*) FROM pg_roles WHERE rolname IN ('{OWNER}', '{WEB}')")
+        if roles != "0":
+            self.check_roles(marker.read_text().strip())
+        owner = self.admin(f"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '{DB}'")
+        if owner:
+            require(owner == OWNER and roles == "2", "The existing Roadmapper database is not owned by this installation.")
+            self.check_schema(allow_empty=True)
+
+    def migrate(self):
+        check_migrations(self.release / "migrations")
+        if not self.check_schema(allow_empty=True):
+            self.backup()
+            call(*self.command(self.release / "bin/node", self.release / "dist/migrate.js", owner=True))
+            self.change()
+        self.check_schema()
 
     def provision(self, entry, *args, data):
         cmd = self.command(self.release / "bin/node", self.release / "dist" / entry, *args, owner=True, private=True)
@@ -180,10 +215,15 @@ class Database:
         if self.rows("SELECT count(*) FROM public.operator_credentials") == "0":
             self.provision("provision.js", data=read_password(self.settings))
 
-    def grant_web(self):
-        # Migration 025 grants column privileges only. Migration 027 grants
-        # table SELECT and INSERT only. Leave both ACLs under migration control.
-        require(self.rows(f"""WITH restricted AS (
+    def check_migration_acl(self):
+        expected = [f"{table}::{privilege}" for table, privileges in MIGRATION_TABLE_GRANTS.items()
+                    for privilege in privileges]
+        expected += ["instance_settings:singleton:SELECT"] + [
+            f"instance_settings:{column}:{privilege}"
+            for column in ("instance_name", "weekly_reserve_percent")
+            for privilege in ("INSERT", "SELECT", "UPDATE")
+        ]
+        rows = self.rows(f"""WITH restricted AS (
                 SELECT oid, relname, relacl FROM pg_class WHERE relnamespace = 'public'::regnamespace
                     AND relname IN ({MIGRATION_ACL_TABLES})
             ), acl AS (
@@ -195,15 +235,14 @@ class Database:
                 CROSS JOIN LATERAL aclexplode(attacl) p
                 WHERE attnum > 0 AND NOT attisdropped
             )
-            SELECT coalesce(array_agg(relation || ':' || column_name || ':' || privilege_type
-                       ORDER BY relation, column_name, privilege_type), ARRAY[]::text[]) = ARRAY[
-                       'instance_settings:instance_name:INSERT', 'instance_settings:instance_name:SELECT',
-                       'instance_settings:instance_name:UPDATE', 'instance_settings:singleton:SELECT',
-                       'mcp_workspace_requests::INSERT', 'mcp_workspace_requests::SELECT']
-                AND coalesce(bool_and(grantee <> 0 AND NOT is_grantable), false)
-            FROM acl WHERE grantee IN (0, '{WEB}'::regrole)""") == "t",
-                "Unexpected Roadmapper web privileges on instance_settings or mcp_workspace_requests. "
-                "Restore the privileges defined by migrations 025 and 027.")
+            SELECT relation || ':' || column_name || ':' || privilege_type ||
+                CASE WHEN grantee = 0 OR is_grantable THEN ':unsafe' ELSE '' END
+            FROM acl WHERE grantee IN (0, '{WEB}'::regrole)""").splitlines()
+        require(sorted(rows) == sorted(expected),
+                "Unexpected Roadmapper web privileges on migration-managed schema 061 tables.")
+
+    def grant_web(self):
+        self.check_migration_acl()
         missing = self.rows(f"""SELECT NOT has_schema_privilege('{WEB}', 'public', 'USAGE') OR EXISTS (
             SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename NOT IN ({MIGRATION_ACL_TABLES}) AND (
                 NOT has_table_privilege('{WEB}', format('public.%I', tablename), 'SELECT')
@@ -270,6 +309,7 @@ class Database:
         require(not agent.is_symlink() and agent.read_bytes() == expected, f"Unexpected local agent configuration: {agent}")
 
     def setup(self):
+        self.install_preflight()
         self.setup_roles()
         self.migrate()
         self.provision_operator()
@@ -298,7 +338,7 @@ def select_shared_endpoint(settings, database_class=Database):
     require(all(os.access(selected / name, os.X_OK) for name in ("psql", "pg_dump", "pg_restore", "pg_isready")),
             f"Prepare the PostgreSQL {major} client tools in {selected}.")
     resolved = dict(settings, pg_major=major, pg_cluster=cluster)
-    database_class(resolved, pg_bin=selected).preflight(require_reservation=True)
+    database_class(resolved, pg_bin=selected).install_preflight()
     return dict(pg_major=major, pg_cluster=cluster)
 
 
@@ -310,7 +350,7 @@ if __name__ == "__main__":
         if action == ["select-shared"]:
             print(json.dumps(select_shared_endpoint(settings)))
         elif action == ["preflight"]:
-            db.preflight(require_reservation=True)
+            db.install_preflight()
             print("ok")
         elif action == ["heartbeat"]:
             require(db.heartbeat(), "No recent authenticated heartbeat for the bundled local agent.")

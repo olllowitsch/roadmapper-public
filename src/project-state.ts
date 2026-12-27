@@ -128,11 +128,11 @@ export function getProjectState(projectId: string) {
     const pendingDevelopment = await hasPendingDevelopmentJob(client, projectId);
     await client.query('COMMIT');
 
-    const counts = { concept: 0, in_progress: 0, accepted: 0 };
+    const counts = { concept: 0, in_progress: 0, provisional: 0, accepted: 0 };
     for (const milestone of roadmap) {
       for (const item of milestone.checkpoints) counts[item.status]++;
     }
-    const total = counts.concept + counts.in_progress + counts.accepted;
+    const total = counts.concept + counts.in_progress + counts.provisional + counts.accepted;
     const recentJobs = page(terminal, limits.terminal_jobs);
     return {
       observation: {
@@ -152,7 +152,8 @@ export function getProjectState(projectId: string) {
       ...(pendingRelease && { pending_release: pendingRelease }),
       roadmap: {
         status: counts.concept === total ? 'concept' : counts.accepted === total ? 'accepted' : 'in_progress',
-        checkpoint_counts: counts,
+        checkpoint_counts: { concept: counts.concept, in_progress: counts.in_progress, accepted: counts.accepted,
+          ...(counts.provisional && { provisional: counts.provisional }) },
         progress: { total, accepted: counts.accepted },
         milestones: page(roadmap.map(({ checkpoints, ...milestone }) => milestone), limits.milestones),
       },

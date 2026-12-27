@@ -16,7 +16,7 @@ import tempfile
 import time
 
 import host
-from release_version import newer, schema
+from release_version import INTERNAL_VERSION, PUBLIC_VERSION, SCHEMA, check_migrations, schema
 from database import DB, OWNER, WEB, Database
 
 FORMAT = "roadmapper-m50.30"
@@ -28,6 +28,10 @@ SYSTEMD = "org.freedesktop.systemd1"
 HEX = re.compile(r"[a-f0-9]{64}")
 BUILD = re.compile(r"[a-f0-9]{16}")
 require = host.require
+
+
+def require_no_pending_restore():
+    require(not host.exists(host.STATE / "restore-pending.json"), "A prepared restore has not finished activation.")
 
 
 def digest(path):
@@ -74,7 +78,8 @@ def same_tree(left, right):
 def extract(payload, destination):
     # npm's relative .bin symlinks are supported. Refuse devices, escaping
     # paths, duplicate names and hard links before unpacking the payload.
-    with tarfile.open(payload, "r:gz") as archive:
+    with tarfile.open(name=str(payload) if isinstance(payload, Path) else None, mode="r:gz",
+                      fileobj=None if isinstance(payload, Path) else payload) as archive:
         members = archive.getmembers()
         names = {Path(member.name) for member in members}
         require(len(names) == len(members), "Duplicate payload entry.")
@@ -89,20 +94,21 @@ def extract(payload, destination):
 
 
 def release_info(tree):
-    version = json.loads((tree / "package.json").read_text())["version"]
+    version = json.loads(controlled(tree / "package.json", stat.S_ISREG).read_text())["version"]
     schema(version)
-    metadata = tree / "release-build.json"
-    build = json.loads(metadata.read_text()) if metadata.is_file() else {}
-    if version != "1.0.0-m90.40.r1.acceptance4":
-        require(build.get("version") == version and BUILD.fullmatch(build.get("buildId", "")),
-                f"Invalid build metadata: {metadata}")
-    return version, build.get("buildId", "")
+    metadata = controlled(tree / "release-build.json", stat.S_ISREG)
+    build = json.loads(metadata.read_text())
+    require(build.get("version") == version and BUILD.fullmatch(build.get("buildId", ""))
+            and (version != PUBLIC_VERSION or build.get("schema") == SCHEMA),
+            f"Invalid version, build or schema metadata: {metadata}")
+    lock = json.loads(controlled(tree / "package-lock.json", stat.S_ISREG).read_text())
+    require(lock.get("version") == version == lock["packages"][""].get("version"), "Release package and lock versions disagree.")
+    return version, build["buildId"]
 
 
 def migrations(tree):
-    paths = sorted((tree / "migrations").glob("*.sql"))
-    for number, path in enumerate(paths, 1):
-        require(re.fullmatch(rf"{number:03d}_[a-z0-9_]+\.sql", path.name), f"Unexpected migration: {path}")
+    paths = check_migrations(tree / "migrations")
+    for path in paths:
         controlled(path, stat.S_ISREG)
     return paths
 
@@ -142,8 +148,8 @@ class Update:
         self.candidate = candidate
         self.target_version, self.target_build = release_info(candidate)
         require(spec == dict(format=FORMAT, payload_sha256=self.target, version=self.target_version,
-                             buildId=self.target_build)
-                and schema(self.target_version) == 27
+                             buildId=self.target_build, schema=SCHEMA)
+                and self.target_version == PUBLIC_VERSION
                 and json.loads((candidate / "update-release.json").read_text()) == {"format": FORMAT},
                 "Update manifest, build and payload disagree.")
         self.target_files = migrations(candidate)
@@ -156,9 +162,7 @@ class Update:
             controlled(self.destination, stat.S_ISDIR)
             require(same_tree(candidate, self.destination), f"Existing target differs from selected payload: {self.destination}")
         if self.installed != self.target:
-            require(newer(self.source_version, self.target_version) or
-                    (self.source_version == self.target_version and not host.exists(self.source / "update-release.json")),
-                    "Downgrade or replacement of an existing update with the same version refused.")
+            require(self.source_version == INTERNAL_VERSION, "Unsupported update source. Only managed internal V3 at schema 061 can upgrade to 3.0.0. An exact payload replay is allowed.")
         require([(p.name, digest(p)) for p in self.source_files] ==
                 [(p.name, digest(p)) for p in self.target_files[:len(self.source_files)]],
                 "Installed migration files are incompatible with the selected release.")
@@ -323,6 +327,10 @@ class Update:
                     "The private Roadmapper proxy no longer requires the web unit.")
 
     def preflight(self):
+        require_no_pending_restore()
+        self._check_live_installation()
+
+    def _check_live_installation(self):
         self.preflight_units()
         controlled(self.config / "agent-id", stat.S_ISREG, private=True)
         agent_config = controlled(self.config / "agent.json", stat.S_ISREG)
@@ -372,6 +380,7 @@ class Update:
                 and self.db.rows("SELECT current_user", os_user=WEB, role=WEB) == WEB
                 and self.db.rows("SELECT current_user", owner=True) == OWNER, "Unexpected Roadmapper database ownership or login.")
         require(self.db.migration_history() == history(self.source_files), "Database schema history does not match the installed release.")
+        self.db.check_schema()
         self.agent_id = self.agent_identity()
         self.http(self.source_version, self.source_build, self.process(WEB_UNIT, self.source / "bin/node"))
         self.process(self.agent_unit, self.source / "bin/roadmapper-agent")
@@ -384,9 +393,11 @@ class Update:
                     "Roadmapper database still has other clients after closing web ingress.")
         reason = self.db.rows("""SELECT CASE
             WHEN EXISTS (SELECT 1 FROM public.jobs WHERE status IN ('queued','running')) THEN 'queued or running jobs'
+            WHEN EXISTS (SELECT 1 FROM public.development_runs WHERE state IN ('running','pausing')
+                         OR batch_state='integration') THEN 'active development or integration'
             WHEN EXISTS (SELECT 1 FROM public.git_operations WHERE status IN ('queued','dispatched','unclear'))
               OR EXISTS (SELECT 1 FROM public.checkpoint_acceptances
-                         WHERE state IN ('inspect_queued','inspecting','ready','apply_queued','applying','blocked'))
+                         WHERE state IN ('inspect_queued','inspecting','ready','apply_queued','applying','blocked','integration_queued','integrating','integration_blocked'))
               OR EXISTS (SELECT 1 FROM public.product_releases WHERE state <> 'published') THEN 'open Git, acceptance or release operations'
             WHEN EXISTS (SELECT 1 FROM public.jobs WHERE stdout_purged_at IS NOT NULL AND stdout_spool_purged_at IS NULL)
                  THEN 'unconfirmed stdout cleanup'
@@ -544,14 +555,8 @@ class Update:
                 sync_dir(self.prefix)
 
     def activate(self):
-        self.cutover = True
-        self.record("migration" if len(self.source_files) < len(self.target_files) else "release switch")
-        if len(self.source_files) < len(self.target_files):
-            self.db.release = self.destination
-            self.command(*self.db.command(self.destination / "bin/node", self.destination / "dist/migrate.js", owner=True))
-            self.db.grant_web()
         require(self.db.migration_history() == history(self.target_files), "Target database schema history is incomplete.")
-        require(self.agent_identity() == self.agent_id, "The registered local agent changed during migration.")
+        require(self.agent_identity() == self.agent_id, "The registered local agent changed before the release switch.")
         self.record("release switch")
         require(os.readlink(self.current) == self.installed and
                 self.reservation.read_bytes() == host.identity(self.settings),
@@ -559,6 +564,7 @@ class Update:
         with tempfile.TemporaryDirectory(dir=self.prefix, prefix=".switch-") as directory:
             link = Path(directory) / "current"
             link.symlink_to(self.target)
+            self.cutover = True
             link.replace(self.current)
             sync_dir(self.prefix)
         save(self.reservation, host.identity(dict(self.settings, payload_sha256=self.target)))

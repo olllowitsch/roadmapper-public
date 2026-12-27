@@ -1,3 +1,4 @@
+import { requireNoPrivateBatch } from './provisional-development.js';
 import type { Client } from 'pg';
 import { requireIdleDevelopment, requireNoAcceptance } from './acceptance.js';
 import { ProjectError, requireWritableProject, validateId, withLockedProject } from './projects.js';
@@ -73,6 +74,7 @@ function consolidatedHead(scope: Acceptance[], previous: string | undefined): st
 }
 
 async function startRelease(client: Client, project: string, version: string): Promise<ProductRelease> {
+  await requireNoPrivateBatch(client, project);
   await requireNoAcceptance(client, project);
   await requireIdleDevelopment(client, project);
   await requireOldestUnpublished(client, project, version);
@@ -89,7 +91,7 @@ async function startRelease(client: Client, project: string, version: string): P
     id: string; agent_id: string; working_directory: string; repository_path: string; main_branch: string;
   }>(
     `SELECT w.* FROM public.workspaces w JOIN public.agents a ON a.id = w.agent_id AND a.enabled
-     WHERE w.project_id = $1 AND w.primary_workspace AND w.repository_path IS NOT NULL AND w.main_branch IS NOT NULL`, [project]);
+     WHERE w.project_id = $1 AND w.primary_workspace AND w.repository_path IS NOT NULL AND w.main_branch IS NOT NULL FOR SHARE OF a`, [project]);
   if (!workspace) throw new ProjectError(409, 'Configure a primary repository and enabled agent first.');
 
   const { rows: scope } = await client.query<Acceptance>(
@@ -150,6 +152,7 @@ export function requestProductRelease(project: string, version: string, attempt?
     const { rows: [release] } = await client.query<ProductRelease>(
       `UPDATE public.product_releases SET state = 'queued', attempt = attempt + 1, detail = NULL
        WHERE project_version_id = $1 AND state = 'blocked' AND attempt = $2 AND attempt < 2147483647
+         AND EXISTS (SELECT 1 FROM public.agents WHERE id = product_releases.agent_id AND enabled FOR SHARE)
        RETURNING ${columns}`, [version, attempt]);
     if (!release) throw new ProjectError(409, 'Reopen the release to check its current attempt.');
     return release;
@@ -188,7 +191,7 @@ export async function dispatchRelease(client: Client, agent: string): Promise<un
   }
   const { rows } = await client.query<{ working_directory: string }>(
     `SELECT DISTINCT working_directory FROM public.jobs
-     WHERE assigned_agent_id = $1 AND job_type = 'HELPER' AND executor = 'codex'
+     WHERE assigned_agent_id = $1 AND job_type = 'HELPER' AND executor <> 'shell'
        AND (status = 'running' OR (status = 'queued' AND execution_id IS NOT NULL))`, [agent]);
   return { ...order, helper_directories: rows.map(row => row.working_directory) };
 }

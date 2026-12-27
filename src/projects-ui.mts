@@ -1,9 +1,11 @@
+import { mountProjectImport } from './project-import-ui.mjs';
+import type { DashboardTarget } from './dashboard.js';
 import type { Project } from './projects.js';
 import { readPreference, writePreference } from './ui-storage.mjs';
 
 export function mountProjects(
-  openProjects: (project?: Project) => void, selectProject: (project?: Project) => void,
-): void {
+  openProjects: (project?: Project) => void, selectProject: (project?: Project, target?: DashboardTarget) => void,
+) {
   const active = document.querySelector<HTMLSelectElement>('#active-project')!;
   const archived = document.querySelector<HTMLSelectElement>('#archived-project')!;
   const archive = document.querySelector<HTMLDetailsElement>('#project-archive')!;
@@ -20,6 +22,11 @@ export function mountProjects(
   const save = document.querySelector<HTMLButtonElement>('#project-save')!;
   const archiveProject = document.querySelector<HTMLButtonElement>('#project-archive-action')!;
   const restore = document.querySelector<HTMLButtonElement>('#project-restore')!;
+  const exportProject = document.querySelector<HTMLButtonElement>('#project-export')!;
+  const exportDialog = document.querySelector<HTMLDialogElement>('#project-export-dialog')!;
+  const download = document.querySelector<HTMLAnchorElement>('#project-export-download')!;
+
+  const provenance = document.querySelector<HTMLElement>('#project-import-origin')!;
 
   let projects: Project[] = [];
   let selected: Project | undefined;
@@ -47,7 +54,7 @@ export function mountProjects(
     );
   }
 
-  function show(project?: Project, creating = false): void {
+  function show(project?: Project, creating = false, target?: DashboardTarget): void {
     selected = project;
     if (project) writePreference('project', project.id);
     active.value = project && !project.archived ? project.id : '';
@@ -64,9 +71,19 @@ export function mountProjects(
     save.textContent = creating ? 'Create project' : 'Save changes';
     archiveProject.hidden = !project || locked;
     restore.hidden = !project?.archived || project.readonly;
+    exportProject.hidden = !project;
+    download.hidden = true;
     mode.textContent = [project?.archived && 'Archived', project?.readonly && 'Read-only'].filter(Boolean).join(' · ');
     mode.hidden = !mode.textContent;
-    selectProject(project);
+    provenance.hidden = true;
+    if (project) void request<{manifest:{source:{instance_name?:string;project_id:string};export_id:string}; imported_at:string}|null>(
+      '/' + project.id + '/import-origin').then(origin => {
+        if (!origin || selected?.id !== project.id) return;
+        provenance.hidden = false;
+        provenance.textContent = 'Imported from ' + (origin.manifest.source.instance_name ?? 'source instance') +
+          ' · ' + origin.manifest.source.project_id + ' · Export ' + origin.manifest.export_id;
+      }).catch(() => {});
+    selectProject(project, target);
   }
 
   function refresh(selectedId?: string): void {
@@ -160,7 +177,60 @@ export function mountProjects(
   });
   archiveProject.addEventListener('click', () => void mutate('archive'));
   restore.addEventListener('click', () => void mutate('restore'));
+  exportProject.addEventListener('click', () => {
+    if (!selected || busy) return;
+    exportDialog.returnValue = '';
+    exportDialog.showModal();
+  });
+  exportDialog.addEventListener('close', async () => {
+    if (busy || !selected || exportDialog.returnValue !== 'export') return;
+    const path = '/' + selected.id + '/export';
+    download.hidden = true;
+    setBusy(true);
+    message.textContent = 'Preparing project export…';
+    try {
+      type Status = { id: string; state: 'collecting' | 'ready' | 'failed'; detail: string };
+      let state = await request<Status>(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ acknowledge_sensitive_content: true }) });
+      while (state.state === 'collecting') {
+        message.textContent = state.detail;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        state = await request<Status>(path + '/' + state.id);
+      }
+      message.textContent = state.detail;
+      if (state.state === 'ready') {
+        download.href = '/api/projects' + path + '/' + state.id + '/download';
+        download.hidden = false;
+        download.focus();
+      }
+    } catch (error) {
+      message.textContent = (error as Error).message;
+    } finally {
+      setBusy(false);
+    }
+  });
+  mountProjectImport(async id => {
+    projects = await request<Project[]>('?includeArchived=true');
+    refresh(id);
+    openProjects(selected);
+  });
   retry.addEventListener('click', () => void load());
   document.querySelector<HTMLElement>('.project-controls')!.hidden = false;
   void load();
+  return async (id: string, signal: AbortSignal, target?: DashboardTarget) => {
+    if (busy) throw new Error('Project selection is busy. Try again.');
+    setBusy(true);
+    try {
+      const directory = await request<Project[]>('?includeArchived=true', { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) });
+      signal.throwIfAborted();
+      projects = directory;
+      loaded = true;
+      options(active, false);
+      options(archived, true);
+      const project = projects.find(item => item.id === id);
+      if (!project) throw new Error('Project is no longer available.');
+      if (project.archived) archive.open = true;
+      show(project, false, target);
+    } finally { setBusy(false); }
+  };
 }

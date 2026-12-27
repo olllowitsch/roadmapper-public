@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ansible/roles/roadmapper_install/files"))
-from release_version import rank
+from release_version import PUBLIC_VERSION, check_migrations
 
 
 def digest(path):
@@ -40,10 +40,11 @@ def pack(tree, output):
             raise SystemExit("tar failed")
 
 
-def build(tag, wheels, output, work):
+def build(tag, wheels, output, work, binding=None):
     version = tag[1:]
-    if not tag.startswith("v") or rank(version)[0] == 0:
-        raise ValueError("Explicit v2 release tag required")
+    if tag != f"v{PUBLIC_VERSION}" or json.loads((ROOT / "package.json").read_text())["version"] != PUBLIC_VERSION:
+        raise ValueError("Explicit v3.0.0 tag must match the source version")
+    check_migrations(ROOT / "migrations")
     if manifest(wheels) != (ROOT / "scripts/release-wheels.sha256").read_text():
         raise ValueError("Wheel set differs from scripts/release-wheels.sha256")
     notices = ("WHEEL-NOTICES.txt", "RUST-COPYRIGHT.html.txt", "THIRD-PARTY.md")
@@ -57,14 +58,6 @@ def build(tag, wheels, output, work):
     for name in ("LICENSE", "NPM-NOTICES.txt", "THIRD-PARTY.md", "README.md", "tsconfig.json", "package.json", "package-lock.json"):
         shutil.copyfile(ROOT / name, source / name)
     (source / "node_modules").symlink_to(ROOT / "node_modules")
-    for name in ("package.json", "package-lock.json"):
-        path = source / name
-        data = json.loads(path.read_text())
-        data["version"] = version
-        if name == "package-lock.json":
-            data["packages"][""]["version"] = version
-        path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-
     assets = {}
     for kind in ("install", "update", "agent", "recovery"):
         stage = work / kind
@@ -75,7 +68,8 @@ def build(tag, wheels, output, work):
         if kind == "agent":
             tree.mkdir()
             shutil.copytree(source / "ansible", tree / "ansible")
-            for file in ("LICENSE", "agent/NOTICES.txt", "config/roadmapper-agent.service", "docs/ANSIBLE-M50.40.md"):
+            for file in ("LICENSE", "agent/NOTICES.txt", "config/roadmapper-agent.service",
+                         "docs/ANSIBLE-M50.40.md", "docs/AGENT-TOOLCHAIN.md"):
                 (tree / file).parent.mkdir(exist_ok=True)
                 shutil.copyfile(source / file, tree / file)
             subprocess.run([sys.executable, "-B", "scripts/package-agent.py", version, tree], cwd=source, check=True)
@@ -91,6 +85,8 @@ def build(tag, wheels, output, work):
         for notice in notices:
             shutil.copyfile(ROOT / notice, tree / notice)
         shutil.copyfile(source / "ansible/requirements.txt", tree / "ansible/requirements.txt")
+        if binding is not None:
+            (tree / "SOURCE-BINDING.json").write_bytes(binding)
         asset = output / (name + ".tar.gz")
         pack(tree, asset)
         assets[kind] = [asset.name, digest(asset)]
@@ -105,6 +101,7 @@ if __name__ == "__main__":
     parser.add_argument("tag")
     parser.add_argument("wheels", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--binding", required=True, type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        build(args.tag, args.wheels.resolve(), args.output.resolve(), Path(temp))
+        build(args.tag, args.wheels.resolve(), args.output.resolve(), Path(temp), args.binding.read_bytes())

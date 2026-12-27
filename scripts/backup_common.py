@@ -20,7 +20,7 @@ UNITS = Path("/etc/systemd/system")
 SERVICES = ("roadmapper.service", "roadmapper-proxy.service", "roadmapper-agent.service")
 ROOTS = (WEB, AGENT, STATE, SPOOL, WORKSPACES, CONFIG, AGENT_CONFIG,
          *(UNITS / name for name in SERVICES), UNITS / "roadmapper-agent.service.d")
-EXCLUDE = (SPOOL / "codex", STATE / "backup-status.json", STATE / ".backup-in-progress")
+EXCLUDE = (SPOOL / "codex", SPOOL / "claude", SPOOL / "ollama", STATE / "backup-status.json", STATE / ".backup-in-progress")
 FORMAT = 1
 UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 RELEASES = {

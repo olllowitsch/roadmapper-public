@@ -76,7 +76,8 @@ export async function applyTestReport(client: Client, agent: string, fields: Rec
        (j.started_at <= $4::timestamptz AND COALESCE(
          (to_jsonb(j) ->> 'codex_finished_at')::timestamptz = $4::timestamptz, true)) AS codex_time_matches, NOT p.archived AND NOT p.readonly AS writable
      FROM public.jobs j JOIN public.projects p ON p.id = j.project_id
-     WHERE j.id = $1 AND j.assigned_agent_id = $2 AND j.execution_id = $3 AND j.launch_id IS NOT NULL FOR UPDATE OF j`,
+     WHERE j.id = $1 AND j.assigned_agent_id = $2 AND j.execution_id = $3 AND j.launch_id IS NOT NULL
+       AND NOT COALESCE((to_jsonb(j)->>'imported_history')::boolean,false) FOR UPDATE OF j`,
     [job, agent, execution, codexFinished ?? null]);
   if (!parent || !await hasIsolatedTests(client)) throw new ProjectError(404, 'Assigned test execution not found.');
   const { rows: [test] } = await client.query(

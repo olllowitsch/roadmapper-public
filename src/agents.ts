@@ -1,6 +1,9 @@
-import type { Client } from 'pg';
+import { capabilities } from './executors.js';
+import { DatabaseError, type Client } from 'pg';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { withDatabase } from './database.js';
+import { migrationFiles, withDatabase } from './database.js';
+import { stopRunsForDisabledAgent } from './development-runs.js';
+import { pauseOfflineSource, quotaSourceOffline } from './quota.js';
 import { saveHealth } from './health.js';
 import { AgentProvisioningError } from './agent-provisioning-diagnostics.js';
 
@@ -12,6 +15,8 @@ export type Agent = {
   enabled: boolean;
   last_seen_at: string | null;
   online: boolean;
+  executors?: import('./executors.js').Matrix;
+  administrative_test_capability?: boolean;
 };
 
 export const agentToken = /^[0-9a-f]{64}$/;
@@ -60,6 +65,12 @@ export async function writeAgentProvisioning(
           SET LOCAL log_parameter_max_length = 0;
           SET LOCAL log_parameter_max_length_on_error = 0
         `);
+        // A release shipping audit support must not provision against an unmigrated database.
+        if (migrationFiles().includes('029_agent_lifecycle.sql')) {
+          const audit = await client.query(`SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.agents'::regclass
+            AND tgname = 'agent_lifecycle' AND tgenabled IN ('O', 'A')`);
+          if (!audit.rowCount) throw new AgentProvisioningError(failure);
+        }
         await write(client);
         await client.query('COMMIT');
       } catch (error) {
@@ -74,7 +85,14 @@ export async function writeAgentProvisioning(
   }
 }
 
-export async function createAgent(value: unknown): Promise<{ id: string; token: string }> {
+async function identifyOperator(client: Client, session: string): Promise<void> {
+  const { rowCount } = await client.query(
+    `SELECT set_config('roadmapper.operator_session', id::text, true)
+       FROM public.operator_sessions WHERE id = $1 FOR KEY SHARE`, [session]);
+  if (!rowCount) throw new AgentProvisioningError('session_expired');
+}
+
+export async function createAgent(value: unknown, session: string): Promise<{ id: string; token: string }> {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
       Object.keys(value).some(key => key !== 'name' && key !== 'hostname')) {
     throw new AgentProvisioningError('invalid_registration');
@@ -85,11 +103,33 @@ export async function createAgent(value: unknown): Promise<{ id: string; token: 
   const token = randomBytes(32).toString('hex');
   const digest = agentDigest(token);
   await writeAgentProvisioning('registration_write_failed', async client => {
+    await identifyOperator(client, session);
     if (await insertAgent(client, id, identity, digest)) return;
     const { rowCount } = await client.query('SELECT 1 FROM public.agents WHERE hostname = $1', [identity.hostname]);
     throw new AgentProvisioningError(rowCount ? 'hostname_conflict' : 'identity_conflict');
   });
   return { id, token };
+}
+
+// Local provisioning may explicitly recover a disabled agent. A stale browser must never unlock it.
+export async function changeAgent(id: string, digest: Buffer | null, session?: string): Promise<void> {
+  await writeAgentProvisioning(digest ? 'rotation_write_failed' : 'disable_write_failed', async client => {
+    if (session !== undefined) await identifyOperator(client, session);
+    try {
+      const result = digest
+        ? await client.query(
+          `UPDATE public.agents SET token_sha256 = $2, enabled = true, last_seen_at = NULL
+           WHERE id = $1 AND token_sha256 <> $2 AND (enabled OR $3)`, [id, digest, session === undefined])
+        : await client.query('UPDATE public.agents SET enabled = false WHERE id = $1', [id]);
+      if (!result.rowCount) throw new AgentProvisioningError(digest ? 'rotation_conflict' : 'agent_missing');
+      if (!digest) await stopRunsForDisabledAgent(client, id);
+    } catch (error) {
+      if (error instanceof DatabaseError && error.code === '23505' && error.constraint === 'agents_token_sha256_key') {
+        throw new AgentProvisioningError('rotation_conflict');
+      }
+      throw error;
+    }
+  });
 }
 
 export function listAgents(): Promise<Agent[]> {
@@ -98,10 +138,16 @@ export function listAgents(): Promise<Agent[]> {
 
 export async function readAgents(client: Client, ids?: string[], observedAt?: Date): Promise<Agent[]> {
   const { rows } = await client.query<Agent>(
-    `SELECT id, name, hostname, agent_version, enabled, last_seen_at,
-       COALESCE(enabled AND last_seen_at > COALESCE($2::timestamptz, statement_timestamp()) - interval '30 seconds', false) AS online
+    `SELECT id, name, hostname, agent_version, enabled, last_seen_at, executors,
+       COALESCE(enabled AND last_seen_at > COALESCE($2::timestamptz, statement_timestamp()) - interval '30 seconds', false) AS online,
+       (to_jsonb(agents)->>'administrative_test_capability')::boolean AS administrative_test_capability
      FROM public.agents WHERE $1::uuid[] IS NULL OR id = ANY($1)
      ORDER BY name, hostname, id`, [ids ?? null, observedAt ?? null]);
+  for (const agent of rows) {
+    agent.executors = capabilities.safeParse(agent.executors).data;
+    if (!agent.executors?.length) delete agent.executors;
+    if (agent.administrative_test_capability == null) delete agent.administrative_test_capability;
+  }
   return rows;
 }
 
@@ -114,15 +160,23 @@ export function withAgent<T>(
       const values = [id, agentDigest(token)];
       const authenticated = heartbeat
         ? await client.query(
-          `UPDATE public.agents SET agent_version = $3, os_info = $4,
-             last_seen_at = GREATEST(last_seen_at, clock_timestamp())
-           WHERE id = $1 AND token_sha256 = $2 AND enabled`, [...values, heartbeat.version, heartbeat.os])
+          `WITH previous AS (
+             SELECT id, last_seen_at FROM public.agents
+             WHERE id=$1 AND token_sha256=$2 AND enabled FOR NO KEY UPDATE
+           )
+           UPDATE public.agents a SET agent_version=$3, os_info=$4,
+             last_seen_at=GREATEST(previous.last_seen_at, clock_timestamp())
+           FROM previous WHERE a.id=previous.id RETURNING previous.last_seen_at AS previous_seen`, [...values, heartbeat.version, heartbeat.os])
         : await client.query(
           'SELECT id FROM public.agents WHERE id = $1 AND token_sha256 = $2 AND enabled FOR SHARE', values);
-      const confirmed = authenticated.rowCount === 1 ? { result: await run(client) } : undefined;
-      if (confirmed && heartbeat?.health !== undefined && heartbeat.os.startsWith('linux/')) {
+      if (heartbeat && authenticated.rowCount && quotaSourceOffline(authenticated.rows[0].previous_seen, Date.now())) {
+        await pauseOfflineSource(client, id);
+      }
+      // Dispatch must see resource pressure reported by this very poll.
+      if (authenticated.rowCount && heartbeat?.health !== undefined && heartbeat.os.startsWith('linux/')) {
         await saveHealth(client, id, heartbeat.version, heartbeat.health);
       }
+      const confirmed = authenticated.rowCount === 1 ? { result: await run(client) } : undefined;
       await client.query('COMMIT');
       return confirmed;
     } catch (error) {

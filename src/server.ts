@@ -1,3 +1,4 @@
+import { expireWeeklyReserves, quotaSources } from './quota.js';
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -16,7 +17,7 @@ import { ProjectError, validateId } from './projects.js';
 import { uiAssets } from './ui-assets.js';
 import { statusSummary, uiPage, type Status } from './ui-page.js';
 
-import { defaultInstanceName, readInstanceName, saveInstanceName } from './instance-settings.js';
+import { defaultInstanceName, instanceSettings, readInstanceName, saveInstanceSettings } from './instance-settings.js';
 import { readInstallationBuild } from './installation-build.js';
 
 const installationBuild = readInstallationBuild(join(__dirname, '..'));
@@ -70,6 +71,10 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   }
 
   const url = new URL(request.url ?? '/', 'http://localhost');
+  if (request.method === 'GET' && url.pathname === '/api/codex-quota') {
+    return json(response, 200, await quotaSources());
+  }
+
   if (request.method === 'GET' && url.pathname === '/api/health') {
     const projectId = url.searchParams.get('project') ?? undefined;
     try {
@@ -81,13 +86,16 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     }
   }
 
+  if (request.method === 'GET' && request.url === '/api/settings') {
+    return json(response, 200, await instanceSettings());
+  }
   if (request.method === 'PUT' && request.url === '/api/settings') {
     try {
       const body = await readFields(request, response, 'Settings');
       if (!body) return;
-      const name = await saveInstanceName(body.fields, session.id);
-      if (name === undefined) return json(response, 401, { error: 'Operator session is no longer active.' });
-      json(response, 200, { instance_name: name });
+      const settings = await saveInstanceSettings(body.fields, session.id);
+      if (settings === undefined) return json(response, 401, { error: 'Operator session is no longer active.' });
+      json(response, 200, settings);
     } catch (error) {
       if (error instanceof ProjectError) return json(response, error.status, { error: error.message });
       return json(response, 503, { error: 'Could not save instance settings. Try again.' });
@@ -148,3 +156,14 @@ server.on('error', () => {
 server.listen(port, '127.0.0.1', () => {
   console.log(`Listening on http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
 });
+
+async function checkWeeklyReserves() {
+  try {
+    await expireWeeklyReserves();
+  } catch {
+    // The next sweep retries. Automatic starts always perform their own check.
+  } finally {
+    setTimeout(checkWeeklyReserves, 15_000).unref();
+  }
+}
+if (files.length >= 37) setTimeout(checkWeeklyReserves, 15_000).unref();

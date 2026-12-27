@@ -1,6 +1,6 @@
 # M50.50 · Sicherung, Wiederherstellung und Release-Rollback
 
-Die Werkzeuge verwenden das reservierte M50.20/M50.30-Layout unter Ubuntu 24.04 oder 26.04 auf amd64. Unterstützt sind `dedicated/nginx_private` und `shared/nginx_existing`, bei Shared auch mit `roadmapper-local-agent.service`. Die Profilgrenzen gelten für den lokalen Controller sowie den in seiner Reservierung eingetragenen Agent. Die V1-Installation mit eigener Proxy- und Agent-Release-Struktur verwendet weiterhin ihre V1-Werkzeuge.
+Die Werkzeuge verwenden das reservierte M50.20/M50.30-Layout unter Ubuntu 26.04 auf amd64 mit Schema 061. Unterstützt sind `dedicated/nginx_private` und `shared/nginx_existing`, bei Shared auch mit `roadmapper-local-agent.service`. Die Profilgrenzen gelten für den lokalen Controller sowie den in seiner Reservierung eingetragenen Agent. Die V1-Installation mit eigener Proxy- und Agent-Release-Struktur verwendet weiterhin ihre V1-Werkzeuge.
 
 ## Paket vorbereiten
 
@@ -75,7 +75,7 @@ Die Aktivierung prüft Zielidentität, unveränderte Historie und Agent-Konfigur
 
 ## Kompatibler Release-Rollback
 
-Den aktuellen M50.30-Payload-SHA und den separat bestätigten SHA des ursprünglichen R3-Payloads angeben. Das alte Release muss lokal vorhanden und bytegleich mit dem Original sein. Innerhalb der unterstützten rc1-Release-Familie sind identische Migrationen mit identischem Inhalt und identische tatsächlich installierte Historie erforderlich. Ein Stand 020 kann auf einer DB 027 nicht anlaufen. Die Wartungsprozedur sichert die eigene DB vor dem Linkwechsel, prüft die Historie erneut und aktiviert das Ziel über den vorhandenen M50.30-Mechanismus. Schema und nach dem Update erfasste Daten bleiben erhalten.
+Den aktiven V3.0.0-Update-Payload und den separat bestätigten SHA des ursprünglichen internen V3-Payloads angeben. Der Ausgangspayload muss lokal vorhanden und bytegleich mit dem Original sein. Beide Releases und die installierte DB müssen exakt Schema 061 aufweisen. V2 und ältere Schema-Stände sind ausgeschlossen. Die Wartungsprozedur sichert die eigene DB vor dem Linkwechsel, prüft die Historie erneut und aktiviert das Ziel über den vorhandenen M50.30-Mechanismus. Schema und nach dem Update erfasste Daten bleiben erhalten.
 
 ```bash
 read -r -p 'Aktiver M50.30-Payload-SHA-256: ' current_sha

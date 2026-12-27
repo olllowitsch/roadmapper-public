@@ -148,6 +148,22 @@ def raw_json(data):
     return (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
 
 
+def prepare_toolchain(args, payload, *, can_change=True, installed_workspaces=None):
+    lock = getattr(args, "toolchain_lock", None)
+    if lock is None:
+        return False
+    import toolchain
+
+    try:
+        return toolchain.prepare_from_lock(lock, check=args.check, maintenance=args.maintenance_confirmed and can_change,
+                                           payload=payload, installed_workspaces=installed_workspaces)
+    except toolchain.DeploymentError as error:
+        hint = ""
+        if not can_change:
+            hint = f" Für Änderungen {UNIT} im bestätigten Wartungsfenster kontrolliert anhalten."
+        raise DeploymentError(f"Toolchain: {error}{hint}") from None
+
+
 class Host:
     prefix = Path("/opt/roadmapper-agent")
     config_dir = Path("/etc/roadmapper-agent")
@@ -328,22 +344,25 @@ class Host:
             require(config == expected and read_regular(self.token, 65, self.private).decode("ascii").removesuffix("\n") == token
                     and (not config["ca_file"] or read_regular(self.ca, 65536, self.owner) == ca),
                     "Installationseingabe weicht vom bestehenden Agenten ab.")
-        workspaces_root = Path(config["workspace_root"])
-        self.directory(workspaces_root, self.root_uid, 0o750)
-        prefix = f"ReadWritePaths={workspaces_root}/"
-        content = read_regular(self.dropin, 65536, self.owner)
-        names = [line.removeprefix(prefix) for line in content.decode("ascii").splitlines() if line.startswith(prefix)]
-        require(names and len(set(names)) == len(names) and all(WORKSPACE.fullmatch(name) for name in names),
-                "Workspace-Freigaben im systemd-Drop-in passen nicht zum Bestandslayout.")
-        workspaces = [workspaces_root / name for name in names]
-        require(content == self.unit_content(workspaces), "Fremdes oder angepasstes Workspace-Drop-in.")
+        workspaces = self.workspace_grants(Path(config["workspace_root"]))
         if args.workspace:
-            require(set(args.workspace) == set(names), "Workspace-Auswahl weicht vom bestehenden Agenten ab.")
+            require(set(args.workspace) == {path.name for path in workspaces}, "Workspace-Auswahl weicht vom bestehenden Agenten ab.")
         token = read_regular(self.token, 65, self.private).decode("ascii").removesuffix("\n")
         require(SHA.fullmatch(token), "Bestandstoken hat ein ungültiges Format.")
         ca = read_regular(self.ca, 65536, self.owner) if config["ca_file"] else None
         require(ca != b"", "CA-Datei ist leer.")
         return config, token, ca, workspaces
+
+    def workspace_grants(self, root):
+        self.directory(root, self.root_uid, 0o750)
+        prefix = f"ReadWritePaths={root}/"
+        content = read_regular(self.dropin, 65536, self.owner)
+        names = [line.removeprefix(prefix) for line in content.decode("ascii").splitlines() if line.startswith(prefix)]
+        require(names and len(set(names)) == len(names) and all(WORKSPACE.fullmatch(name) for name in names),
+                "Workspace-Freigaben im systemd-Drop-in passen nicht zum Bestandslayout.")
+        workspaces = [root / name for name in names]
+        require(content == self.unit_content(workspaces), "Fremdes oder angepasstes Workspace-Drop-in.")
+        return workspaces
 
     def guarded_layout(self, existing):
         for path in (self.prefix, self.config_dir, self.spool, self.units / UNIT, self.fresh_workspaces):
@@ -569,6 +588,45 @@ class Host:
                 time.sleep(min(1, remaining / 1_000_000_000))
         raise DeploymentError(f"Kein neuer bestätigter Pull der erwarteten UUID und Version. journalctl -u {UNIT} prüfen.")
 
+    def apply_existing_release(self, args, payload, user, binary, workspaces):
+        require(self.property("UnitFileState") == "enabled", "Agent ist nicht regulär aktiviert. Dienstzustand prüfen.")
+        state = self.property("ActiveState")
+        require(state in ("active", "inactive", "failed"), f"Dienst befindet sich im Übergang ({state}).")
+        stopped = state != "active"
+        if stopped:
+            require(args.maintenance_confirmed, "Exklusives Wartungsfenster für den angehaltenen Agenten bestätigen.")
+            require(self.idle(user, binary) != "active", "Der angehaltene Agent wurde zwischenzeitlich gestartet.")
+        else:
+            self.verify_pid(int(self.property("MainPID")), user, binary)
+
+        # An active service must not become eligible for changes if it stops
+        # during the toolchain preflight. Check Mode may still plan the change.
+        changed = prepare_toolchain(args, payload, can_change=args.check or stopped, installed_workspaces=workspaces)
+        if args.check:
+            return False
+        if stopped:
+            try:
+                self.verify_unit(user)
+                require(self.property("UnitFileState") == "enabled", "Agent ist nicht mehr regulär aktiviert.")
+                state = self.idle(user, binary)
+                require(state != "active", "Der angehaltene Agent wurde zwischenzeitlich gestartet.")
+                if state == "failed":
+                    self.ctl("reset-failed", UNIT)
+                self.ctl("start", UNIT)
+                self.heartbeat(user, binary, args.agent_id, args.version)
+            except (DeploymentError, OSError, subprocess.SubprocessError) as error:
+                reason = str(error) if isinstance(error, DeploymentError) else type(error).__name__
+                raise DeploymentError(
+                    f"Wiederanlauf nicht bestätigt ({reason}). systemctl status und journalctl -u {UNIT} prüfen. "
+                    "Die geprüfte Toolchain-Auswahl bleibt bestehen. Ursache im Wartungsfenster beheben und "
+                    "denselben Apply mit Agent-UUID, Archiv und Toolchain-Lock wiederholen, sobald der "
+                    "Dienstzustand geklärt ist."
+                ) from None
+        else:
+            self.heartbeat(user, binary, args.agent_id, args.version)
+        print(f"Identität {args.agent_id}, Version {args.version}: neuer Pull bestätigt")
+        return changed or stopped
+
     def execute(self, args, payload):
         existing = present(self.config)
         require(existing or args.action == "install", "Kein unterstützter externer Agent installiert.")
@@ -591,6 +649,7 @@ class Host:
             config, token, ca = self.read_install_input(args)
             print("Preflight: TLS und vorhandene Registrierung prüfen", flush=True)
             authorized(config, token, ca)
+            prepare_toolchain(args, payload)
             if args.check:
                 return False
             print("Installation: reservierte Pfade und Konto anlegen", flush=True)
@@ -601,6 +660,7 @@ class Host:
             self.command("systemd-analyze", "--man=no", "verify", self.unit)
             self.ctl("daemon-reload")
             self.verify_unit(user)
+            prepare_toolchain(args, payload, installed_workspaces=[self.fresh_workspaces / name for name in args.workspace])
         else:
             config, token, ca, workspaces = self.read_existing(args)
             self.verify_permissions(user, config, workspaces)
@@ -628,15 +688,14 @@ class Host:
             print("Preflight: TLS und vorhandene Registrierung prüfen", flush=True)
             authorized(config, token, ca)
             if current == args.version and pending is None:
-                require(self.property("UnitFileState") == "enabled", "Agent ist nicht regulär aktiviert. Dienstzustand prüfen.")
-                self.heartbeat(user, old_binary, args.agent_id, args.version)
-                print(f"Identität {args.agent_id}, Version {args.version}: neuer Pull bestätigt")
-                return False
+                return self.apply_existing_release(args, payload, user, old_binary, workspaces)
             require(args.maintenance_confirmed, "Exklusives Wartungsfenster für den Agenten bestätigen.")
             if current != args.version:
                 self.idle(user, old_binary)
                 if present(self.releases / args.version):
                     self.verify_binary(args.version, payload)
+            if not fresh_resume or args.check:
+                prepare_toolchain(args, payload, installed_workspaces=None if fresh_resume else workspaces)
             if args.check:
                 return False
             if fresh_resume:
@@ -646,6 +705,7 @@ class Host:
                     self.command("systemd-analyze", "--man=no", "verify", self.unit)
                     self.ctl("daemon-reload")
                 self.verify_unit(user)
+                prepare_toolchain(args, payload, installed_workspaces=workspaces)
             if current != args.version:
                 self.stage(args.version, payload)
                 if pending is None:
@@ -685,6 +745,7 @@ def parse(argv=None):
     parser.add_argument("--maintenance-confirmed", action="store_true")
     parser.add_argument("--credentials", type=Path)
     parser.add_argument("--ca", type=Path)
+    parser.add_argument("--toolchain-lock", type=Path)
     parser.add_argument("--workspace", action="append", default=[])
     return parser.parse_args(argv)
 

@@ -8,6 +8,7 @@ import grp
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import pwd
 import re
@@ -24,6 +25,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import host
+from release_version import INTERNAL_VERSION, PUBLIC_VERSION, migration_history, migration_manifest, schema
 import update
 from database import DB, OWNER, WEB, Database
 
@@ -271,18 +273,14 @@ class Maintenance(update.Update):
     def __init__(self, source=""):
         super().__init__(None, source)
 
-    def preflight(self):
-        require(not host.exists(restore_journal()), "A prepared restore has not finished activation.")
-        super().preflight()
-
     def rollback(self, payload, expected, apply):
         self.load_installed()
         require(update.HEX.fullmatch(self.selected_source) and self.installed in (self.selected_source, expected)
                 and self.selected_source != expected, "The selected rollback source is not active.")
         selected = update.controlled(self.prefix / self.selected_source, stat.S_ISDIR)
-        require(update.schema(update.release_info(selected)[0]) == 27
+        require(update.release_info(selected)[0] == PUBLIC_VERSION
                 and json.loads((selected / "update-release.json").read_text()) == {"format": update.FORMAT},
-                "Rollback requires an M50.30 update as the selected source.")
+                "Rollback requires the selected 3.0.0 update payload.")
         require(update.HEX.fullmatch(expected) and update.digest(payload) == expected, "Rollback payload SHA-256 mismatch.")
         self.target = expected
         self.destination = update.controlled(self.prefix / expected, stat.S_ISDIR)
@@ -309,8 +307,8 @@ class Maintenance(update.Update):
         return apply
 
     def check_rollback_schema(self, source):
-        require(update.schema(self.target_version) == 27
-                and len(self.target_files) == update.schema(self.target_version)
+        require(self.target_version == INTERNAL_VERSION
+                and len(self.target_files) == schema(self.target_version)
                 and [(p.name, update.digest(p)) for p in source] ==
                     [(p.name, update.digest(p)) for p in self.target_files]
                 and self.db.migration_history() == update.history(self.target_files),
@@ -457,8 +455,9 @@ def validate(manifest, machine, agent):
             and manifest["agent_id"] == agent and archive.UUID.fullmatch(agent)
             and archive.UUID.fullmatch(manifest["backup_id"]) and CLUSTER.fullmatch(manifest["pg_cluster"])
             and update.HEX.fullmatch(settings["payload_sha256"]) and settings["pg_major"] in (16, 18)
-            and isinstance(manifest["release"], str)
-            and len(manifest["migration_history"]) == update.schema(manifest["release"])
+            and schema(manifest["release"])
+            and manifest["migration_history"] == migration_history()
+            and manifest["migrations"] == {name: digest for digest, name in migration_manifest()}
             and set(users) == names and all(type(u[k]) is int and 0 < u[k] < 1000 for u in users.values() for k in ("uid","gid"))
             and all(len({u[k] for u in users.values()}) == len(names) for k in ("uid","gid"))
             and manifest["tls_scope"] in ("owned", "external") and manifest["retention"] in ("managed", "protected")
@@ -947,6 +946,7 @@ def activate(args):
             and data["migrations"] == migration_hashes(operation.source_files)
             and operation.db.migration_history() == update.history(operation.source_files)
             and data["agent_id"] == operation.agent_identity(), "Restore target identity or schema changed.")
+    operation.db.check_schema()
     config = archive.read_json(host.CONFIG / "agent.json")
     require(config == host.local_agent_files(operation.settings, data["agent_id"]),
             "Restored Agent config differs from the reserved Origin or paths.")
@@ -1028,8 +1028,8 @@ def activate(args):
         pid = operation.process(update.WEB_UNIT, operation.source / "bin/node")
         require(effective_verifier(pid) == data["verifier"], "Effective MCP verifier path differs after activation.")
         operation.target_version, operation.candidate = operation.source_version, operation.source
-        # The normal preflight also checks the effective lifecycle, config and DB roles.
-        update.Update.preflight(operation)
+        # Keep this activation's journal in place through all live checks.
+        operation._check_live_installation()
         if layout.site:
             content = data["published_site"]["sha256"].encode()
             identity = host.atomic(host.CONFIG / "nginx-loaded", content, exclusive=True)
@@ -1089,6 +1089,9 @@ def cli():
         print("Read-only argument validation passed. Host checks were skipped.")
         return
     require(os.geteuid() == 0, "Run the local maintenance helper as root.")
+    os_release = platform.freedesktop_os_release()
+    require(os_release.get("ID") == "ubuntu" and os_release.get("VERSION_ID") == "26.04"
+            and platform.machine() == "x86_64", "V3 recovery requires Ubuntu 26.04 amd64.")
     os.umask(0o077)
     with v1.lock(Path("/run/lock"), os.O_DIRECTORY):
         if args.action == "backup":
@@ -1100,6 +1103,7 @@ def cli():
         elif args.action == "rollback":
             Maintenance(args.source).rollback(args.payload, args.sha256, args.apply)
         else:
+            update.require_no_pending_restore()
             operation = Maintenance()
             operation.load_installed()
             retention.expire(args.directory, args.days, args.apply, operation.agent_identity(), retention_destination,

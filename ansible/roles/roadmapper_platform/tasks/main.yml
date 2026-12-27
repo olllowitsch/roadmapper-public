@@ -13,7 +13,7 @@
       - ansible_facts.distribution == 'Ubuntu'
       - ansible_facts.architecture == 'x86_64'
       - ansible_facts.distribution_version in roadmapper_postgresql_by_ubuntu_version
-    fail_msg: Local Roadmapper profiles require Ubuntu 24.04 or 26.04 LTS on x86_64.
+    fail_msg: Local Roadmapper profiles require Ubuntu 26.04 LTS on x86_64.
 
 - name: Select the PostgreSQL major for this platform
   ansible.builtin.set_fact:

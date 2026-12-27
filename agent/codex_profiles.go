@@ -12,28 +12,52 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
+var plannerDisabledFeatures = []string{
+	"shell_tool", "unified_exec", "js_repl", "code_mode", "apps", "multi_agent", "plugins", "browser_use",
+	"request_permissions_tool", "skill_mcp_dependency_install",
+}
+
+func plannerCodexPolicy() []string {
+	policy := []string{"--strict-config", "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`, "-c", `web_search="disabled"`}
+	for _, feature := range plannerDisabledFeatures {
+		policy = append(policy, "-c", "features."+feature+"=false")
+	}
+	return policy
+}
+
 func codexPolicy(job assignment) (string, []string, bool) {
 	if job.Type == "HELPER" {
+		if job.RoadmapPlanner && job.Profile == nil && job.Executor == "codex" {
+			return "roadmap-planner", plannerCodexPolicy(), true
+		}
 		if job.Profile != nil {
 			return "", nil, false
 		}
-		return "", []string{"--sandbox", "read-only", "--skip-git-repo-check"}, true
+		return "restricted", permissionArgs(helperFilesystem(job), false), true
 	}
 	profile := "restricted"
 	if job.Profile != nil {
 		profile = *job.Profile
 	}
-	if (job.Type != "CODE" && job.Type != "REVIEW") || job.Worktree == nil || !job.Worktree.valid(job.Directory) {
+	if (job.Type != "CODE" && job.Type != "REVIEW") || !job.validDevelopmentDirectory() {
 		return "", nil, false
 	}
-	if profile == "development" && job.Type == "CODE" && job.Executor == "codex" && job.Test == nil && job.Resume == "" {
+	if (profile == "development" || profile == "development-db") && job.Type == "CODE" && job.Executor == "codex" && job.Test == nil && (job.Resume == "" || job.Session != nil) {
 		return profile, nil, true
 	}
-	if profile != "restricted" && profile != "isolated-tests" {
+	if (profile == "development-review" || profile == "administrative-review") && (!job.ReviewEnvironment || job.StrictReview == "" || job.Test != nil) {
 		return "", nil, false
+	}
+	if profile != "restricted" && profile != "isolated-tests" && profile != "development-review" && profile != "administrative-review" {
+		return "", nil, false
+	}
+	if job.ReviewEnvironment {
+		// The actual policy can only be constructed after the private export.
+		return profile, nil, job.Type == "REVIEW" && job.Executor == "codex" && (job.Resume == "" || job.Session != nil)
 	}
 	return profile, permissionArgs(developmentFilesystem(job), false), true
 }
@@ -58,10 +82,19 @@ func permissionArgs(filesystem map[string]string, network bool) []string {
 }
 
 func developmentJobFilesystem(job assignment, scratch, spool string) map[string]string {
+	if job.ReviewEnvironment {
+		// Codex creates synthetic mount points (.git, .codex, etc.) in
+		// writable roots. Keep CLI mount points in scratch and the
+		// private runner's writable copies outside the CLI roots.
+		return map[string]string{":minimal": "read", filepath.Join(filepath.Dir(scratch), "export"): "read", scratch: "write", "/run/credentials": "none"}
+	}
 	paths := developmentFilesystem(job)
 	paths[scratch] = "write"
 	if trustedTestPath(developmentBrowser, true) {
 		paths[developmentBrowser] = "read"
+	}
+	if trustedTestPath(reviewCache, true) {
+		paths[reviewCache] = "read"
 	}
 	// :minimal includes /etc/resolv.conf, whose systemd-resolved target is under /run.
 	for _, path := range []string{"/run/systemd/resolve/stub-resolv.conf", "/run/systemd/resolve/resolv.conf"} {
@@ -74,11 +107,39 @@ func developmentJobFilesystem(job assignment, scratch, spool string) map[string]
 	return paths
 }
 
-func developmentJobPolicy(job assignment, scratch, spool string) []string {
+func developmentJobPolicy(job assignment, scratch, spool string, database ...*testDBLease) []string {
 	// Use the same CLI home and provider selection as restricted jobs.
-	return append(permissionArgs(developmentJobFilesystem(job, scratch, spool), true),
-		"-c", fmt.Sprintf(`shell_environment_policy.set={HOME=%q,TMPDIR=%q,CODEX_HOME=%q,npm_config_cache=%q}`,
-			scratch, scratch, filepath.Join(scratch, "codex"), filepath.Join(scratch, "npm-cache")))
+	settings := fmt.Sprintf(`shell_environment_policy.set={HOME=%q,TMPDIR=%q,CODEX_HOME=%q,npm_config_cache=%q`,
+		scratch, scratch, filepath.Join(scratch, "codex"), filepath.Join(scratch, "npm-cache"))
+	if !job.ReviewEnvironment {
+		paths, err := installedRunnerPaths()
+		switch {
+		case err != nil && !missing(runnerContractPath):
+			settings += `,ROADMAP_NODE="/nonexistent",ROADMAP_NPM="/nonexistent"`
+		case paths.node != "":
+			settings += fmt.Sprintf(",ROADMAP_NODE=%q,ROADMAP_NPM=%q", paths.node, paths.npm)
+		}
+		if trustedTestPath(developmentBrowser, true) {
+			settings += fmt.Sprintf(",ROADMAP_PLAYWRIGHT_MODULE=%q,ROADMAP_CHROMIUM_BIN=%q",
+				developmentBrowser+"/playwright-core", developmentBrowser+"/chromium")
+		}
+		if trustedTestPath(reviewCache, true) {
+			settings += fmt.Sprintf(",ROADMAP_NPM_FIXTURE=%q", reviewCache)
+		}
+		settings += fmt.Sprintf(",PYTHONDONTWRITEBYTECODE=%q,PYTHONPYCACHEPREFIX=%q", "1", filepath.Join(scratch, "python-cache"))
+	}
+	if len(database) != 0 {
+		for _, setting := range database[0].settings(database[0].directory) {
+			key, value, _ := strings.Cut(setting, "=")
+			settings += fmt.Sprintf(",%s=%q", key, value)
+		}
+	}
+	return append(permissionArgs(developmentJobFilesystem(job, scratch, spool), !job.ReviewEnvironment),
+		"-c", settings+"}")
+}
+
+func helperFilesystem(job assignment) map[string]string {
+	return map[string]string{":minimal": "read", job.Directory: "read", "/run/credentials": "none"}
 }
 
 func developmentFilesystem(job assignment) map[string]string {
@@ -102,23 +163,39 @@ func developmentFilesystem(job assignment) map[string]string {
 // configuration contents. Codex merges permission tables and MCP servers across
 // layers, so the overrides alone do not prove the intended configuration.
 func checkCodexConfig(binary, directory string, env, policy []string, job assignment, scratch, spool string) string {
+	return inspectCodexConfig(binary, directory, env, policy, job, scratch, spool, nil)
+}
+
+func inspectCodexConfig(binary, directory string, env, policy []string, job assignment, scratch, spool string, requiresLogin *bool) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	args := append(append([]string{"app-server"}, policy...), "--stdio")
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Dir, cmd.Env = directory, env
 	cmd.WaitDelay = time.Second
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		return "codex_profile_unsupported"
 	}
 	output, err := cmd.StdoutPipe()
-	if err != nil || cmd.Start() != nil {
+	if err != nil {
+		input.Close()
 		return "codex_profile_unsupported"
 	}
+	if err := cmd.Start(); err != nil {
+		if inaccessibleExec(err) {
+			return "codex_binary_launch"
+		}
+		return "codex_profile_unsupported"
+	}
+	closePipes := func() { input.Close(); output.Close() }
+	stopReading := context.AfterFunc(ctx, closePipes)
 	defer func() {
+		stopReading()
 		cancel()
-		input.Close()
+		closePipes()
 		cmd.Wait()
 	}()
 	decoder := json.NewDecoder(io.LimitReader(output, 256*1024))
@@ -127,10 +204,21 @@ func checkCodexConfig(binary, directory string, env, policy []string, job assign
 		Error  *json.RawMessage `json:"error"`
 		Result struct {
 			Config struct {
-				DefaultPermissions string           `json:"default_permissions"`
-				Approval           string           `json:"approval_policy"`
-				LegacyMode         *json.RawMessage `json:"sandbox_mode"`
-				LegacyWorkspace    *json.RawMessage `json:"sandbox_workspace_write"`
+				Provider  string `json:"model_provider"`
+				Providers map[string]struct {
+					URL           string `json:"base_url"`
+					Wire          string `json:"wire_api"`
+					Key           string `json:"env_key"`
+					IdleMillis    int64  `json:"stream_idle_timeout_ms"`
+					RequiresLogin bool   `json:"requires_openai_auth"`
+				} `json:"model_providers"`
+				Context            int                        `json:"model_context_window"`
+				Features           map[string]json.RawMessage `json:"features"`
+				WebSearch          json.RawMessage            `json:"web_search"`
+				DefaultPermissions string                     `json:"default_permissions"`
+				Approval           string                     `json:"approval_policy"`
+				LegacyMode         *json.RawMessage           `json:"sandbox_mode"`
+				LegacyWorkspace    *json.RawMessage           `json:"sandbox_workspace_write"`
 				MCP                map[string]struct {
 					Enabled *bool `json:"enabled"`
 				} `json:"mcp_servers"`
@@ -166,14 +254,43 @@ func checkCodexConfig(binary, directory string, env, policy []string, job assign
 		return "codex_profile_unsupported"
 	}
 	config := reply.Result.Config
+	if requiresLogin != nil {
+		*requiresLogin = config.Provider == "" || config.Provider == "openai" || config.Providers[config.Provider].RequiresLogin
+	}
+	if job.Executor == "ollama" {
+		provider := config.Providers[config.Provider]
+		if job.Binding == nil || config.Provider != stringValue(job.Binding.Provider) || provider.Wire != "responses" || provider.Key != "ROADMAP_LOOPBACK_TOKEN" ||
+			!strings.HasPrefix(provider.URL, "http://127.0.0.1:") || !slices.Contains(policy, ollamaProviderFlag(config.Provider, provider.URL, provider.IdleMillis)) ||
+			!slices.Contains(policy, fmt.Sprintf("model_context_window=%d", config.Context)) || string(config.WebSearch) != `"disabled"` || string(config.Features["hooks"]) != "false" {
+			return "codex_profile_conflict"
+		}
+	}
 	for _, server := range config.MCP {
 		if server.Enabled == nil || *server.Enabled {
 			return "codex_profile_external_tools"
 		}
 	}
+	if job.RoadmapPlanner {
+		for _, feature := range plannerDisabledFeatures {
+			if string(config.Features[feature]) != "false" {
+				return "codex_profile_external_tools"
+			}
+		}
+		if string(config.WebSearch) != `"disabled"` || config.Approval != "never" || config.LegacyMode == nil ||
+			string(*config.LegacyMode) != `"read-only"` || config.DefaultPermissions != "" || config.LegacyWorkspace != nil {
+			return "codex_profile_conflict"
+		}
+		return ""
+	}
 	profile := config.Permissions["roadmapper"]
-	expected := developmentFilesystem(job)
+	var expected map[string]string
 	networkEnabled := "false"
+	if job.Type == "HELPER" {
+		expected = helperFilesystem(job)
+		expected["/run/credentials"] = "deny"
+	} else {
+		expected = developmentFilesystem(job)
+	}
 	if scratch != "" {
 		expected = developmentJobFilesystem(job, scratch, spool)
 		for path, access := range expected {
@@ -181,7 +298,9 @@ func checkCodexConfig(binary, directory string, env, policy []string, job assign
 				expected[path] = "deny" // The CLI serializes an explicit denial as deny.
 			}
 		}
-		networkEnabled = "true"
+		if !job.ReviewEnvironment {
+			networkEnabled = "true"
+		}
 	}
 	if config.DefaultPermissions != "roadmapper" || config.Approval != "never" || config.LegacyMode != nil ||
 		config.LegacyWorkspace != nil || profile.Extends != nil || profile.Credentials != nil || profile.Roots != nil {

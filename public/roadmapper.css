@@ -23,11 +23,14 @@
 .dapp-header button { font: inherit; color: inherit; background: transparent; border: 1px solid #999; cursor: pointer; }
 .dapp-header h1 { font-size: 1.15rem; margin: 0; }
 .dapp-statusbar {
-  grid-template-columns: 6rem minmax(0, 1fr);
+  grid-template-columns: 6rem minmax(0, 1fr) minmax(0, auto) auto;
   color: var(--ui-text);
   background: var(--ui-subtle);
   border-color: var(--ui-border);
 }
+#codex-quota { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+#quota-source { max-width: 18vw; font: inherit; }
+#quota-value { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .dapp-statusbar__time { border-color: var(--ui-border); }
 .dapp-statusbar[data-severity] .dapp-statusbar__state { color: inherit; gap: 0; }
 .panel-body { padding: .75rem; overflow: auto; }
@@ -114,6 +117,9 @@
 #version-name { min-width: 0; }
 #history-revision { max-width: 100%; }
 #roadmap-tree-label, #roadmap-heading { margin: 0 0 .45rem; font-size: 1rem; }
+#auto-workflow { position: sticky; top: 0; z-index: 1; width: 100%; }
+#roadmap-form #auto-release { width: auto; }
+.auto-release-marker { font-size: .85rem; }
 #roadmap-tree { --roadmap-toggle-width: 1.6rem; }
 #roadmap-tree, #roadmap-tree ul { margin: .25rem 0; list-style: none; padding: 0; }
 #roadmap-tree ul { margin-inline-start: .65rem; padding-inline-start: .45rem; border-inline-start: 1px solid var(--ui-border); }
@@ -135,10 +141,92 @@
 #roadmap-form :is(input, textarea)[readonly] { background: var(--ui-subtle); }
 #roadmap-form textarea { resize: vertical; }
 #roadmap-metadata:has(#roadmap-revision-label:empty) { display: none; }
-.roadmap-tabs { display: flex; gap: .25rem; }
+.roadmap-tabs { display: flex; flex: none; flex-wrap: wrap; gap: .25rem; }
 .roadmap-tabs button[aria-selected="true"] { font-weight: 650; }
 #roadmap-actions[hidden] { display: none; }
-#checkpoint-git-status { overflow-wrap: anywhere; }
+#roadmap-content { display: contents; }
+#roadmap-panel:not([hidden]):has(#definition-panel:not([hidden])) {
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+  overflow-wrap: anywhere;
+}
+#roadmap-content:has(#definition-panel:not([hidden])) {
+  display: block;
+  overflow: auto;
+  flex: 1;
+}
+#roadmap-panel > #roadmap-message { flex: none; }
+#roadmap-panel[data-scroll-actions]:not([hidden]):has(#definition-panel:not([hidden])) {
+  overflow: auto;
+  scroll-padding-block: .35rem;
+  display: block;
+}
+#roadmap-panel[data-scroll-actions] > #roadmap-content:has(#definition-panel:not([hidden])) {
+  overflow: visible;
+}
+#roadmap-panel > #roadmap-actions {
+  flex: none;
+  margin: 0 0 .45rem;
+  padding-bottom: .4rem;
+  border-bottom: 1px solid var(--ui-border);
+  overflow-wrap: anywhere;
+}
+#actions-heading { flex-basis: 100%; font-size: 1rem; margin: 0; }
+#roadmap-actions :is(button, label, select), #checkpoint-product-version { min-width: 0; max-width: 100%; }
+#checkpoint-version-new span {
+  display: inline-block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+#roadmap-form #checkpoint-accept, #roadmap-form #actions-heading,
+#roadmap-actions:not(:has(button:not([hidden]))) { display: none; }
+@media (max-height: 540px) {
+  #roadmap-panel > #roadmap-actions { gap: .15rem; font-size: .85rem; }
+  #roadmap-actions button { padding: .15rem .25rem; }
+}
+#definition-panel textarea, #review-instructions textarea {
+  field-sizing: content;
+  min-height: 3lh;
+  resize: none;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+#definition-panel label, #review-instructions label { font-weight: 650; }
+.definition-toggle { margin-block: .2rem; }
+.definition-markdown { line-height: 1.55; overflow-wrap: anywhere; margin-bottom: 1rem; }
+.definition-markdown > * { margin-block: .4rem; }
+.definition-markdown :is(ul, ol) { padding-inline-start: 2rem; }
+.definition-markdown blockquote { margin-inline: 0; padding-inline-start: .65rem; border-left: 3px solid var(--ui-border); }
+#roadmap-form .definition-markdown pre {
+  max-height: none;
+  overflow: visible;
+  white-space: pre-wrap;
+  background: var(--ui-subtle);
+  padding: .5rem;
+}
+#build-id {
+  border: 0;
+  background: transparent;
+  color: var(--ui-muted);
+  font: .82rem monospace;
+  cursor: pointer;
+  height: 100%;
+  user-select: text;
+}
+#build-feedback:empty { display: none; }
+#build-feedback:not(:empty) {
+  position: absolute;
+  bottom: 100%;
+  right: 0;
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-border);
+  padding: .45rem;
+}
+#acceptance-progress, #checkpoint-git-status { overflow-wrap: anywhere; }
 #roadmap-panel:has(#jobs-panel:not([hidden])) #checkpoint-git-status { display: none; }
 
 .status-icon[data-status="concept"] { color: var(--ui-muted); }
@@ -186,29 +274,78 @@
 #agents-table :is(th, td) { text-align: start; padding: .25rem .5rem; border-bottom: 1px solid var(--ui-border); }
 #agents-message:empty { display: none; }
 
-#roadmap-panel:has(#jobs-panel:not([hidden])) {
-  container-type: size;
-  scrollbar-gutter: stable;
-  overflow-anchor: none;
+#roadmap-panel:not([hidden]):has(#jobs-panel:not([hidden])),
+#roadmap-form:not([hidden]):has(#jobs-panel:not([hidden])),
+#jobs-panel:not([hidden]), #helper-result:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
 }
-#roadmap-form:has(#jobs-panel:not([hidden])) { max-width: none; }
+#roadmap-panel:has(#jobs-panel:not([hidden])) :is(#roadmap-heading, #roadmap-metadata, #roadmap-mode) {
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#roadmap-form:has(#jobs-panel:not([hidden])), #jobs-panel, #job-layout {
+  flex: 1 1 0;
+  min-height: 0;
+  max-width: none;
+}
 #jobs-panel {
   --job-output-line: 1.25rem;
   --job-output-padding: .5rem;
-  /* The roadmap panel scrolls when the live output is taller than its content box. */
-  --job-output-height: max(33cqh, calc(10 * var(--job-output-line) + 2 * var(--job-output-padding) + 2px));
 }
-#helper-workspace { max-width: 100%; }
-#job-grid { height: clamp(5rem, 24cqh, 15rem); }
-#job-grid .dg-table { min-width: var(--job-grid-min-width, 100%); }
+/* Only constrain the preferred pixels when the splitter or details would disappear. */
+#job-layout .dpl-root:not(.dpl-resizing) > .dpl-split--rows {
+  grid-template-rows: min(var(--jobs-height), max(90px, calc(100% - 78px - var(--dpl-splitter-size))))
+    var(--dpl-splitter-size) minmax(0, 1fr) !important;
+}
+#job-grid, #helper-result { height: 100%; }
+#helper-result > [role=tabpanel] { min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; }
+#job-output [data-stream=stderr] { color: var(--status-error); }
+#job-details pre { max-height: 16rem; }
+.job-toolbar, #job-tabs { display: flex; align-items: center; gap: .3rem; flex: none; }
+.job-toolbar:has(+ #helper-summary[hidden]) > button { display: none; }
+.job-toolbar { min-height: 28px; overflow: auto; white-space: nowrap; }
+#job-tabs button[aria-selected=true] { font-weight: bold; }
+#job-dialog { width: min(34rem, 95vw); max-height: 92vh; overflow: auto; }
+#job-dialog select { max-width: 100%; }
+#helper-start { margin-top: .5rem; }
+/* The table gets its exact pixel sum from Brosoft. Constrain only the scroll container. */
+:is(#job-grid, #sample-panel) .dg { width: max-content; max-width: 100%; }
+#job-grid .dg-scroll { overscroll-behavior: contain; }
 #job-grid .dg-row { cursor: pointer; }
 #job-grid .dg-row > td { height: 25px; line-height: 18px; }
 #job-grid td[data-key="id"] { font: 13px/18px monospace; }
 #job-grid .dg-row:focus-visible { outline-offset: -2px; }
 #job-grid .dg-row.dg-selected > td { border-top: 0; }
+/* Reserve the measurement status even at the grid's 20px minimum. */
+.job-tokens-partial {
+  margin-inline: -4px;
+  container-type: inline-size;
+  display: flex;
+  justify-content: flex-end;
+  gap: 3px;
+}
+.job-tokens-partial > span { overflow: hidden; text-overflow: ellipsis; }
+.job-tokens-partial > strong { flex: none; }
+@container (width < 90px) {
+  .job-tokens-partial > strong { font-size: 0; }
+  .job-tokens-partial > strong::before { content: "◐"; font-size: 13px; }
+}
+.job-status[hidden] { display: none; }
+#checkpoint-plan-progress .job-status { margin-inline-end: 0.3em; }
 .job-status { display: inline-block; vertical-align: middle; }
 .job-status[data-status="queued"]::before { content: "○"; }
 .job-status[data-status="completed"]::before { content: "✓"; color: var(--status-success); }
+.job-status[data-status="passed"]::before { content: "✓"; color: var(--status-success); }
+.job-status[data-status="unverified"]::before { content: "◇"; color: var(--ui-muted); }
+.job-status[data-status="manual_required"]::before { content: "?"; color: var(--status-warning); }
+.job-status[data-status="findings"]::before { content: "!"; color: var(--status-warning); }
+.job-status[data-status="blocked"]::before { content: "⊘"; color: var(--status-warning); }
 .job-status[data-status="failed"]::before { content: "✕"; color: var(--status-error); }
 .job-status[data-status="cancelled"]::before { content: "⊘"; }
 #helper-message {
@@ -218,8 +355,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-#helper-result,
-.job-output-slot { min-width: 0; }
+
 #helper-result dl {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -228,13 +364,12 @@
 #helper-result dd { margin: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #helper-result #helper-job-id-line { white-space: normal; overflow-wrap: anywhere; }
 #helper-copy-job-id { font: inherit; }
-#helper-status-line { display: flex; align-items: center; gap: .4rem; }
 #helper-status { overflow: hidden; text-overflow: ellipsis; }
+#helper-result[data-syncing] > [role="tabpanel"] { visibility: hidden; }
 #helper-cancel { flex: none; font: inherit; line-height: 1; padding: 0 .35rem; }
 #helper-result h3 { font-size: .9rem; margin: .55rem 0 .25rem; }
 .job-output {
   width: 100%;
-  max-height: var(--job-output-height);
   min-height: calc(var(--job-output-line) + 2 * var(--job-output-padding) + 2px);
   margin: 0;
   padding: var(--job-output-padding);
@@ -246,13 +381,6 @@
   overflow-anchor: none;
   scrollbar-gutter: stable;
 }
-#helper-result[data-reserve] .job-output-slot {
-  display: grid;
-  grid-template-rows: auto var(--job-output-height);
-  align-items: start;
-}
-#helper-result[data-live] .job-output-slot > pre { height: var(--job-output-height); }
-
 #roadmap-tree .roadmap-code-jobs > li { margin-inline-start: var(--roadmap-toggle-width); }
 #roadmap-tree .roadmap-code-jobs .roadmap-entry {
   font-size: 0.875rem;
@@ -263,7 +391,7 @@
   padding-inline-start: 1rem;
 }
 
-#revision-restart-dialog, #agent-provisioning {
+#acceptance-dialog, #revision-restart-dialog, #agent-provisioning {
   width: min(42rem, calc(100% - 2rem));
   max-height: calc(100% - 2rem);
   border: 1px solid var(--ui-border);
@@ -330,3 +458,189 @@
   content: "✕ " / "";
   font-weight: 700;
 }
+
+#roadmap-panel:has(#review-panel:not([hidden])) {
+  scrollbar-gutter: stable;
+  overflow-wrap: anywhere;
+}
+#roadmap-panel:has(#review-panel:not([hidden])) :is(.checkpoint-base, #checkpoint-git-status[data-status="succeeded"]) {
+  display: none;
+}
+#roadmap-form:has(#review-panel:not([hidden])) { max-width: none; }
+#roadmap-form:has(#review-panel:not([hidden]) #criterion-decisions:not([hidden])) > #roadmap-actions:not([hidden]) {
+  /* Keep the scroll range while a candidate check hides the bottom actions. */
+  display: flex;
+  min-block-size: calc(1lh + .6rem + 2px);
+}
+#review-panel { container-type: inline-size; }
+#review-job { width: 100%; font: inherit; }
+#review-panel details { margin-top: .45rem; border-top: 1px solid var(--ui-border); }
+#review-panel summary { cursor: pointer; padding: .3rem 0; font-weight: 600; }
+#review-panel pre, #development-run pre, .review-text { white-space: pre-wrap; margin: .25rem 0; }
+#review-panel pre, #review-technical > div { font-size: .9rem; }
+#review-panel pre, #development-run pre { max-height: 24rem; overflow: auto; background: var(--ui-subtle); padding: .5rem; }
+#development-run { overflow-wrap: anywhere; }
+#review-technical > div:not(:empty) { margin-bottom: .35rem; }
+#review-instructions label { display: none; }
+#review-candidate { white-space: pre-line; }
+#review-technical:has(#review-candidate.dialog-error:not([hidden])) summary { color: var(--status-error); }
+.review-validity { display: flex; align-items: baseline; gap: .55rem; margin: .55rem 0; }
+.review-validity strong { flex: none; background: var(--ui-selected); padding: .1rem .4rem; border-radius: 2px; }
+.review-validity[data-status="invalid"] strong { color: var(--status-error); }
+.review-validity[data-status="stale"] strong { color: var(--status-warning); }
+.review-totals { display: flex; flex-wrap: wrap; gap: .35rem; margin-bottom: .5rem; }
+#review-panel [data-verdict] {
+  font-size: .85rem;
+  font-weight: 650;
+  color: var(--ui-muted);
+}
+.review-totals [data-verdict] {
+  padding: .2rem .45rem;
+  background: color-mix(in srgb, currentColor 9%, var(--ui-surface));
+  border-radius: 3px;
+}
+#review-panel [data-verdict="PASS"] { color: var(--status-success); }
+#review-panel [data-verdict="FAIL"], .review-finding :is([data-severity="high"], [data-severity="critical"]) { color: var(--status-error); }
+#review-panel [data-verdict="BLOCKED"], .review-finding [data-severity="medium"] { color: var(--status-warning); }
+[data-verdict="PASS"]::before { content: "✓ " / ""; }
+[data-verdict="FAIL"]::before { content: "✕ " / ""; }
+[data-verdict="BLOCKED"]::before { content: "⊘ " / ""; }
+[data-verdict="MANUAL_REQUIRED"]::before { content: "◇ " / ""; }
+#review-evidence h4, #criterion-decisions h4 { margin: .7rem 0 .15rem; }
+.review-row {
+  display: grid;
+  grid-template-columns: 11rem minmax(0, 1fr);
+  align-items: baseline;
+  padding: .4rem 0;
+  border-top: 1px solid var(--ui-border);
+}
+.review-row strong { font-weight: 600; }
+.review-row .review-text { margin: 0; }
+.review-row small { color: var(--ui-muted); }
+.review-finding { border-inline-start: 3px solid var(--ui-border); padding-inline-start: .45rem; }
+@container (max-width: 32rem) {
+  .review-row { grid-template-columns: 1fr; gap: .12rem; }
+  .review-totals { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr); }
+}
+@container (max-width: 20rem) {
+  .review-totals { display: flex; }
+  .review-validity { flex-wrap: wrap; }
+}
+
+#criterion-status:not([hidden]) {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: .15rem .5rem;
+  margin-top: .35rem;
+}
+#criterion-status small { grid-column: 1 / -1; color: var(--ui-muted); }
+.criterion-row {
+  grid-template-columns: 7rem minmax(0, 1fr) 6rem;
+  align-items: start;
+  gap: .5rem;
+}
+.criterion-row > span { font-size: .85rem; line-height: 1.15rem; min-height: 2.3rem; }
+.criterion-row > div > span:not(:empty) { display: block; font-size: .85rem; }
+.criterion-row button { width: 100%; min-height: 2rem; font-size: .85rem; }
+.criterion-row button[aria-disabled="true"] { color: var(--ui-muted); cursor: default; }
+.criterion-row button[aria-busy="true"] { cursor: progress; }
+@container (max-width: 32rem) {
+  .criterion-row { grid-template-columns: minmax(0, 1fr) 6rem; gap: .15rem; }
+  .criterion-row > div { grid-column: 1 / -1; }
+  .criterion-row button { grid-area: 1 / 2; }
+  #criterion-status:not([hidden]) { grid-template-columns: 1fr; }
+}
+@container (max-width: 36rem) {
+  .bound-review { display: grid; grid-template-columns: 7rem 1fr; min-height: calc(2lh + .2rem); }
+}
+@container (max-width: 20rem) {
+  .bound-review { grid-template-columns: 1fr; min-height: calc(3lh + .75rem); }
+}
+
+/* Brosoft scopes its spinner tokens to .dg. Keep the same animation and
+   reduced-motion policy in the tree, with a fixed icon slot. */
+#roadmap-tree .status-icon.dg-spinner { width: .9rem; }
+#roadmap-tree .dg-spinner::before { content: none; }
+#roadmap-tree :is(.job-status, .status-icon.dg-spinner) {
+  --dg-border: var(--ui-border);
+  --dg-accent: var(--ui-text);
+  align-self: center;
+  justify-self: center;
+}
+#roadmap-tree .roadmap-code-jobs .roadmap-entry { align-items: center; }
+#roadmap-tree .roadmap-entry[aria-pressed=true] {
+  background: #dcecff;
+  box-shadow: inset 4px 0 #174c82, inset 0 0 0 1px #174c82;
+}
+#roadmap-tree button:has(.job-status[data-latest]),
+#job-grid .dg-row:has(.job-status[data-latest]) > td {
+  background: #e4e6eb;
+  color: #242424;
+}
+#roadmap-tree button:has(.job-status[data-latest]:is([data-status=completed], [data-status=passed])),
+#job-grid .dg-row:has(.job-status[data-latest]:is([data-status=completed], [data-status=passed])) > td {
+  background: #ceefd8;
+}
+#roadmap-tree button:has(.job-status[data-latest][data-status=failed]),
+#job-grid .dg-row:has(.job-status[data-latest][data-status=failed]) > td {
+  background: #ffdbdb;
+}
+#job-grid .dg-selected:has(.job-status[data-latest]) > td {
+  box-shadow: inset 0 2px #174c82, inset 0 -2px #174c82;
+}
+
+.historical-review-pass { color: var(--ui-muted); }
+
+.dg-table .grid-aggregates td {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  padding: 2px 3px;
+  background: var(--dg-header-bg);
+  border-top: 1px solid var(--dg-border);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.grid-aggregates select {
+  max-width: 100%;
+  padding: 0;
+  font: inherit;
+  font-size: .85em;
+}
+.grid-aggregates small { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--dg-muted); }
+.grid-aggregates td > div { overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+
+#dashboard { height: 100%; }
+#dashboard h2 { margin-top: 0; }
+#dashboard table { width: 100%; border-collapse: collapse; }
+#dashboard th, #dashboard td { padding: .45rem .65rem; border-bottom: 1px solid var(--ui-border); text-align: left; vertical-align: top; }
+#dashboard th { background: var(--ui-subtle); }
+#dashboard button { font: inherit; color: inherit; background: transparent; padding: 0; border: 0; text-align: left; text-decoration: underline; cursor: pointer; }
+#dashboard-archive { margin-top: 1rem; }
+.dapp-workspace__content[hidden], .global-detail [data-track-key="installation"],
+.global-detail [data-track-key="installation"] + .dpl-splitter, .global-detail #detail-tabs,
+.global-detail [data-panel-id="details"] > .dpl-panel__header { display: none; }
+.global-detail [data-track-key="details"] { grid-column: 1 / -1; }
+.global-detail [data-panel-id="details"], .global-detail #details { grid-template-rows: minmax(0, 1fr); }
+.global-detail #detail-content { grid-row: 1; }
+
+#backlog-grid { max-width: 100%; overflow: auto; margin-block: .5rem; }
+#backlog-form { max-width: 50rem; }
+#backlog-form fieldset, #backlog-form label:not([hidden]) { display: grid; gap: .3rem; }
+#backlog-form fieldset { gap: .6rem; margin-block: .5rem; }
+#backlog-form :is(input, select, textarea) { min-width: 0; font: inherit; }
+#backlog-form button { justify-self: start; }
+
+#checkpoint-planning select { max-width: 100%; }
+#checkpoint-plan-progress details { margin-block: .4rem; }
+#checkpoint-plan-progress [data-plan-job] { margin-block: .5rem; overflow-wrap: anywhere; }
+#checkpoint-plan-progress [data-plan-job] small { display: block; }
+#development-preview-dialog { width: min(52rem, 92vw); max-height: 92vh; }
+#development-base { max-width: 100%; }
+#development-preview { max-height: 55vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+#planning-review-dialog { width: min(58rem, 92vw); max-height: 92vh; }
+#planning-review-dialog form, #planning-review-profile, #planning-review-result article { margin-block: 0.75rem; }
+#planning-review-profile label, #planning-review-result article label { display: block; }
+#planning-review-result textarea { display: block; width: 100%; box-sizing: border-box; }
+#planning-review-result { overflow-wrap: anywhere; }

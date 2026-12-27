@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"log"
 	"os"
@@ -28,6 +29,10 @@ func enableSubreaper() error {
 // The supervisor has no children unrelated to this execution. A child in a
 // separate session is still adopted here when its parent exits.
 func signalChildren() bool {
+	return signalChildrenWith(syscall.SIGKILL)
+}
+
+func signalChildrenWith(sig syscall.Signal) bool {
 	signalled := false
 	threads, _ := os.ReadDir("/proc/self/task")
 	for _, thread := range threads {
@@ -43,7 +48,7 @@ func signalChildren() bool {
 			}
 			// Refuse numeric-PID signalling. Check parentage after opening
 			// the pidfd, then signal only through that same process handle.
-			if process.WithHandle(func(uintptr) {}) == nil && isLiveChild(pid) && process.Kill() == nil {
+			if process.WithHandle(func(uintptr) {}) == nil && isLiveChild(pid) && process.Signal(sig) == nil {
 				signalled = true
 			}
 			_ = process.Release()
@@ -69,6 +74,18 @@ func runProcess(cmd *exec.Cmd, cancelled func() bool, started func(int)) process
 }
 
 func runProcessMode(cmd *exec.Cmd, cancelled func() bool, started func(int), cleanupOnExit bool) processResult {
+	return runWithReview(cmd, cancelled, started, cleanupOnExit, nil)
+}
+
+func runWithReview(cmd *exec.Cmd, cancelled func() bool, started func(int), cleanupOnExit bool, serve func(context.Context)) processResult {
+	return runWithGrace(cmd, cancelled, nil, started, cleanupOnExit, serve)
+}
+
+// runWithGrace stops on cancelled(). If grace() then returns a positive
+// period (a reached execution limit, M10.70), the children first receive
+// SIGTERM for a controlled shutdown and SIGKILL once the period has passed or
+// grace() drops to zero (operator cancel). Otherwise they are killed at once.
+func runWithGrace(cmd *exec.Cmd, cancelled func() bool, grace func() time.Duration, started func(int), cleanupOnExit bool, serve func(context.Context)) processResult {
 	if cancelled() {
 		return processResult{cancelled: true, confirmed: true}
 	}
@@ -79,6 +96,15 @@ func runProcessMode(cmd *exec.Cmd, cancelled func() bool, started func(int), cle
 		return processResult{confirmed: true}
 	}
 	started(cmd.Process.Pid)
+	// Stop and join the private runner before the subreaper takes over wait4.
+	stopRunner := func() {}
+	if serve != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); serve(ctx) }()
+		stopRunner = func() { cancel(); <-done }
+		defer stopRunner()
+	}
 
 	waited := make(chan error, 1)
 	go func() { waited <- cmd.Wait() }()
@@ -87,9 +113,11 @@ func runProcessMode(cmd *exec.Cmd, cancelled func() bool, started func(int), cle
 	var root syscall.WaitStatus
 	var exitedAt string
 	var rootWaited, signalled, killed bool
+	var killAt time.Time
 	for {
 		select {
 		case err := <-waited:
+			stopRunner()
 			var exit *exec.ExitError
 			if cmd.ProcessState == nil || (err != nil && !errors.As(err, &exit) &&
 				!(cleanupOnExit && errors.Is(err, exec.ErrWaitDelay))) {
@@ -127,7 +155,18 @@ func runProcessMode(cmd *exec.Cmd, cancelled func() bool, started func(int), cle
 			}
 		}
 		if cancelled() {
-			signalled = signalChildren() || signalled
+			period := time.Duration(0)
+			if grace != nil && !rootWaited {
+				period = grace()
+			}
+			switch {
+			case period > 0 && killAt.IsZero():
+				killAt = time.Now().Add(period)
+				signalChildrenWith(syscall.SIGTERM)
+			case period > 0 && time.Now().Before(killAt):
+			default:
+				signalled = signalChildren() || signalled
+			}
 		} else if cleanupOnExit && rootWaited {
 			signalChildren()
 		}
@@ -143,7 +182,16 @@ func (a jobAgent) startSupervisor(dir string, job assignment, done chan struct{}
 	if workspace != nil {
 		defer workspace.Close()
 	}
-	if err != nil || (job.Worktree != nil && !verifyCodeWorktree(a.spool.root.Name(), workspace, job)) {
+	valid := err == nil
+	if valid && job.Worktree != nil {
+		if job.MilestoneReview != nil {
+			valid = job.Worktree.Workspace != a.spool.root.Name() && within(a.spool.root.Name(), job.Worktree.Workspace) &&
+				job.MilestoneReview.matches(workspace, job.Worktree)
+		} else {
+			valid = verifyCodeWorktree(a.spool.root.Name(), workspace, job)
+		}
+	}
+	if !valid {
 		switch {
 		case errors.Is(err, errSymlinkDirectory):
 			log.Print("Job workspace path contains a symlink; save the canonical directory on the assigned agent")
@@ -160,9 +208,20 @@ func (a jobAgent) startSupervisor(dir string, job assignment, done chan struct{}
 		return false
 	}
 	cmd := workspaceSupervisorCommand(dir, workspace)
+	limits := a.limits
+	if limits.total == 0 {
+		limits = defaultExecutionLimits()
+	}
+	cmd.Env = append(cmd.Env, limits.environment())
+	if job.Profile != nil && administrativeProfile(*job.Profile) && a.testDBBroker != "" {
+		cmd.Env = append(cmd.Env, "ROADMAP_TEST_DB_BROKER="+a.testDBBroker, "ROADMAP_TEST_DB_AGENT="+strings.ToLower(a.id))
+	}
+	if job.StrictReview != "" && a.strictReviewSocket != "" {
+		cmd.Env = append(cmd.Env, "ROADMAP_STRICT_REVIEW_SOCKET="+a.strictReviewSocket, "ROADMAP_STRICT_REVIEW_AGENT="+strings.ToLower(a.id))
+	}
 	if cmd.Start() != nil {
 		zero := 0
-		result := jobFailure("sandbox_start_failed")
+		result := job.readinessFailure("supervisor_launch_failed", string(sandboxUnavailable))
 		result.OutputCount = &zero
 		close(done)
 		return saveRecord(dir, "result.json", result) == nil
@@ -208,6 +267,11 @@ func supervise(dir string) error {
 	if err := syncDirectory(dir); err != nil {
 		return err
 	}
+	limits, err := parseExecutionLimits(os.Getenv(executionLimitsEnv))
+	if err != nil {
+		return err
+	}
+	activeLimits = limits
 	if err := enableSubreaper(); err != nil {
 		return err
 	}
@@ -229,12 +293,7 @@ func supervise(dir string) error {
 		startError = saveRecord(dir, "start.json", started)
 	}
 	cancelled := func() bool { return cancelRecorded(dir, job) }
-	var result *jobResult
-	if job.Executor == "codex" {
-		result = runCodex(workspace, dir, filepath.Join(filepath.Dir(dir), "codex"), job, cancelled, onStart, capture.write)
-	} else {
-		result = shell(workspace, job.Prompt, cancelled, onStart, capture.write)
-	}
+	result := executeAssignment(workspace, dir, job, cancelled, onStart, capture.write)
 	if result == nil || capture.err != nil || startError != nil {
 		return errors.New("Job state or capture is unresolved")
 	}

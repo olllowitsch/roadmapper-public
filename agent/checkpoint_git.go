@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -17,24 +18,84 @@ import (
 	"time"
 )
 
+type batchCommit struct {
+	Revision string `json:"revision"`
+	Commit   string `json:"commit"`
+	Tree     string `json:"tree"`
+}
+
+type privateBatchOrder struct {
+	Run         string        `json:"run"`
+	MainBase    string        `json:"main_base"`
+	Predecessor string        `json:"predecessor"`
+	Prefix      []batchCommit `json:"prefix,omitempty"`
+	Chain       []batchCommit `json:"chain,omitempty"`
+}
+
+func (batch *privateBatchOrder) ref(revision string) string {
+	return "refs/heads/roadmapper/batch/" + batch.Run + "/" + revision
+}
+
+func (batch *privateBatchOrder) valid(order gitAssignment) bool {
+	if !uuidPattern.MatchString(batch.Run) || batch.Run != strings.ToLower(batch.Run) ||
+		order.ReleaseTag != "" || order.Previous != "" || order.SetAside ||
+		(batch.MainBase != "" && !commitPattern.MatchString(batch.MainBase)) ||
+		(batch.Predecessor != "" && (!uuidPattern.MatchString(batch.Predecessor) ||
+			batch.Predecessor != strings.ToLower(batch.Predecessor) || batch.Predecessor == order.Revision ||
+			batch.MainBase == "" || !commitPattern.MatchString(order.Base))) {
+		return false
+	}
+	entries := batch.Chain
+	if len(entries) == 0 {
+		entries = batch.Prefix
+		if len(entries) == 0 {
+			return batch.Predecessor == "" && (order.Acceptance == nil || batch.MainBase != "")
+		}
+		last := entries[len(entries)-1]
+		if last.Revision != batch.Predecessor || last.Commit != order.Base {
+			return false
+		}
+	} else if len(batch.Prefix) != 0 || order.Acceptance == nil || !order.Acceptance.Apply || batch.MainBase == "" {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		if !uuidPattern.MatchString(entry.Revision) || entry.Revision != strings.ToLower(entry.Revision) ||
+			seen[entry.Revision] || !commitPattern.MatchString(entry.Commit) || !commitPattern.MatchString(entry.Tree) {
+			return false
+		}
+		seen[entry.Revision] = true
+	}
+	if len(batch.Chain) == 0 {
+		return !seen[order.Revision]
+	}
+	last := batch.Chain[len(batch.Chain)-1]
+	return last.Revision == order.Revision && last.Commit == order.Acceptance.TargetCommit && last.Tree == order.Acceptance.TargetTree
+}
+
 type gitAssignment struct {
-	ID               string           `json:"id"`
-	Revision         string           `json:"revision_id"`
-	Workspace        string           `json:"workspace_directory"`
-	Repository       string           `json:"repository_path"`
-	Main             string           `json:"main_branch"`
-	Previous         string           `json:"old_revision_id,omitempty"`
-	Base             string           `json:"expected_base,omitempty"`
-	Helpers          []string         `json:"helper_directories,omitempty"`
-	Acceptance       *acceptanceOrder `json:"acceptance,omitempty"`
-	SetAside         bool             `json:"set_aside,omitempty"`
-	ReleaseTag       string           `json:"release_tag,omitempty"`
-	ReleaseTimestamp string           `json:"release_timestamp,omitempty"`
-	Attempt          int              `json:"attempt,omitempty"`
+	ID               string             `json:"id"`
+	Revision         string             `json:"revision_id"`
+	Workspace        string             `json:"workspace_directory"`
+	Repository       string             `json:"repository_path"`
+	Main             string             `json:"main_branch"`
+	Previous         string             `json:"old_revision_id,omitempty"`
+	Base             string             `json:"expected_base,omitempty"`
+	Helpers          []string           `json:"helper_directories,omitempty"`
+	Batch            *privateBatchOrder `json:"batch,omitempty"`
+	Acceptance       *acceptanceOrder   `json:"acceptance,omitempty"`
+	SetAside         bool               `json:"set_aside,omitempty"`
+	RecoveryOnly     bool               `json:"recovery_only,omitempty"`
+	ReleaseTag       string             `json:"release_tag,omitempty"`
+	ReleaseTimestamp string             `json:"release_timestamp,omitempty"`
+	Attempt          int                `json:"attempt,omitempty"`
 }
 
 func (order gitAssignment) valid() bool {
-	if !uuidPattern.MatchString(order.ID) || order.ID != strings.ToLower(order.ID) {
+	if (order.Batch != nil && !order.Batch.valid(order)) || !uuidPattern.MatchString(order.ID) || order.ID != strings.ToLower(order.ID) {
+		return false
+	}
+	if order.RecoveryOnly && (order.ReleaseTag != "" || order.Acceptance != nil || order.Previous != "" || order.SetAside) {
 		return false
 	}
 	if order.ReleaseTag != "" {
@@ -45,7 +106,8 @@ func (order gitAssignment) valid() bool {
 	return order.ReleaseTimestamp == "" && uuidPattern.MatchString(order.Revision) && order.Revision == strings.ToLower(order.Revision) &&
 		(!order.SetAside || (order.Acceptance == nil && order.Previous == order.Revision)) &&
 		((order.Acceptance != nil && order.Previous == "" && commitPattern.MatchString(order.Base) && order.Attempt > 0 && order.Acceptance.valid()) ||
-			(order.Acceptance == nil && order.Previous == "" && (order.Base == "" || commitPattern.MatchString(order.Base)) && order.Attempt == 0) ||
+			(order.Acceptance == nil && order.Previous == "" && ((order.Attempt == 0 && (order.Base == "" || commitPattern.MatchString(order.Base))) ||
+				(order.Attempt >= 2 && order.Batch != nil && commitPattern.MatchString(order.Batch.MainBase) && commitPattern.MatchString(order.Base)))) ||
 			(order.Acceptance == nil && uuidPattern.MatchString(order.Previous) && order.Previous == strings.ToLower(order.Previous) &&
 				(order.Previous != order.Revision || order.SetAside) && commitPattern.MatchString(order.Base) && order.Attempt > 0))
 }
@@ -58,6 +120,7 @@ type gitResult struct {
 }
 
 func gitFailure(status, detail string, base *string) gitResult {
+	detail = reportDetail(detail)
 	return gitResult{Status: status, Detail: &detail, Base: base}
 }
 
@@ -135,6 +198,9 @@ func runGitAssignment(ctx context.Context, root string, order gitAssignment, jou
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	failed := func(detail string) gitResult {
+		if order.RecoveryOnly {
+			return gitFailure("unclear", detail, nil)
+		}
 		if order.ReleaseTag != "" {
 			return gitFailure("blocked", detail, &order.Base)
 		}
@@ -196,6 +262,12 @@ func runGitAssignment(ctx context.Context, root string, order gitAssignment, jou
 	if order.ReleaseTag != "" {
 		return runProductRelease(git, order, journal, base, lock)
 	}
+	if order.Batch != nil && len(order.Batch.Chain) != 0 {
+		return integrateBatch(ctx, git, order, journal, base, lock, recheck)
+	}
+	if order.Batch != nil && order.Batch.MainBase != "" && base != order.Batch.MainBase {
+		return failed("The configured main branch moved from the private batch base.")
+	}
 	if order.Acceptance != nil {
 		return runAcceptance(ctx, git, order, journal, base, lock, recheck)
 	}
@@ -203,6 +275,19 @@ func runGitAssignment(ctx context.Context, root string, order gitAssignment, jou
 		return restartGitWorktree(ctx, git, order, journal, lock, base, recheck)
 	}
 
+	mainBase := base
+	basisRef := mainRef
+	if order.Batch != nil && order.Batch.Predecessor != "" {
+		if brokenBatchRef(git, order.Batch, order.Batch.Prefix) != "" {
+			return failed("The private checkpoint prefix no longer matches the approved chain.")
+		}
+		basisRef = order.Batch.ref(order.Batch.Predecessor)
+		var direct bool
+		base, direct = directRevisionRef(git, basisRef)
+		if !direct || base != order.Base {
+			return failed("The private predecessor ref no longer matches the approved commit.")
+		}
+	}
 	if order.Base != "" && base != order.Base {
 		return failed("The configured main branch does not match the last accepted or published commit.")
 	}
@@ -211,27 +296,84 @@ func runGitAssignment(ctx context.Context, root string, order gitAssignment, jou
 	branchRef := "refs/heads/" + branch
 	target := filepath.Join(order.Workspace, "roadmapper-"+order.Revision)
 	unclear := func(detail string) gitResult { return gitFailure("unclear", detail, &base) }
-	// show-ref --exists differentiates a missing ref (2) from lookup errors (1).
-	if !missing(target) || !exitIs(git("show-ref", "--exists", branchRef).Run(), 2) {
-		return unclear("The revision worktree path or branch is occupied or could not be verified.")
+	// Prove absence of all three artifacts. Git may leave an administrative
+	// registration even if the checkout directory and branch are both absent.
+	registration := func() (bool, bool) {
+		entries, err := listWorktrees(git)
+		if err != nil {
+			return false, false
+		}
+		admins, err := os.ReadDir(filepath.Join(repo, ".git", "worktrees"))
+		// Git can omit an incomplete administrative entry from its listing.
+		if (err != nil && !errors.Is(err, os.ErrNotExist)) || len(entries) != len(admins)+1 {
+			return false, false
+		}
+		return revisionRegistration(entries, target, branchRef)
 	}
-	if before, err := ref(mainRef); err != nil || before != base {
-		return unclear("The main branch changed during verification.")
+	refAbsent := func(name string) bool {
+		loose := filepath.Join(repo, ".git", name)
+		return missing(loose) && missing(loose+".lock") && exitIs(git("show-ref", "--exists", name).Run(), 2)
 	}
-	if git("worktree", "add", "--no-track", "-b", branch, "--", target, base).Run() != nil {
-		return unclear("Git worktree creation failed. The revision branch or worktree may already exist.")
+	basisUnchanged := func() bool {
+		main, directMain := directRevisionRef(git, mainRef)
+		basis, directBasis := directRevisionRef(git, basisRef)
+		return directMain && directBasis && main == mainBase && basis == base &&
+			(order.Batch == nil || (refAbsent(order.Batch.ref(order.Revision)) &&
+				brokenBatchRef(git, order.Batch, order.Batch.Prefix) == ""))
 	}
+	clean := func() bool {
+		present, valid := registration()
+		return valid && !present && missing(target) && refAbsent(branchRef) &&
+			basisUnchanged()
+	}
+	cleanFailed := func(detail string) gitResult {
+		if !clean() {
+			return unclear("Git worktree creation failed. The revision branch, worktree registration or basis could not be verified.")
+		}
+		if order.Batch != nil && order.Batch.MainBase == "" {
+			// Retain the verified initial Main observation for an explicit bound retry.
+			return unclear(detail)
+		}
+		return gitFailure("failed", detail, nil)
+	}
+	if !recheck {
+		if !clean() {
+			return unclear("The revision worktree path, branch, registration or Git basis is occupied or could not be verified.")
+		}
+		if order.RecoveryOnly {
+			if order.Attempt > 0 {
+				return cleanFailed("The Git preparation attempt ended before a result was recorded. No revision artifacts were found.")
+			}
+			return gitFailure("failed", "The development run stopped before Git worktree preparation.", nil)
+		}
+		preflightDir, preflightErr := os.MkdirTemp(order.Workspace, ".git-preflight-*")
+		if preflightErr != nil {
+			return cleanFailed("Workspace directory is not writable. Check agent filesystem permissions (e.g. ReadWritePaths in service configuration).")
+		}
+		if os.Remove(preflightDir) != nil {
+			return unclear("Could not remove the Git preparation preflight directory.")
+		}
+		if git("worktree", "add", "--no-track", "-b", branch, "--", target, base).Run() != nil {
+			return cleanFailed("Git worktree creation failed without partial state. Check filesystem permissions and disk space.")
+		}
+	}
+
 	worktree := func(args ...string) (string, error) {
 		output, err := gitCommand(ctx, target, args...).Output()
 		return strings.TrimSuffix(string(output), "\n"), err
 	}
-	actual, actualErr := ref(branchRef)
-	main, mainErr := ref(mainRef)
+	actual, direct := directRevisionRef(git, branchRef)
+	present, valid := registration()
+	verified := order
+	verified.Base = base
+	if !direct || actual != base || !present || !valid || !linkedRevision(ctx, verified, order.Revision, target) {
+		return unclear("The revision branch and worktree registration could not be verified.")
+	}
 	head, headErr := worktree("symbolic-ref", "--quiet", "HEAD")
 	commit, commitErr := worktree("rev-parse", "--verify", "HEAD")
-	common, commonErr := worktree("rev-parse", "--path-format=absolute", "--git-common-dir")
-	if actualErr != nil || mainErr != nil || headErr != nil || commitErr != nil || commonErr != nil ||
-		actual != base || main != base || head != branchRef || commit != base || common != filepath.Join(repo, ".git") {
+	status, statusErr := worktree("status", "--porcelain", "--untracked-files=all", "--ignored")
+	if headErr != nil || commitErr != nil || statusErr != nil || status != "" ||
+		head != branchRef || commit != base || !basisUnchanged() {
 		return unclear("The worktree, revision branch or main branch could not be verified after creation.")
 	}
 	return gitResult{Status: "succeeded", Base: &base}
@@ -243,6 +385,7 @@ func exitIs(err error, code int) bool {
 }
 
 const gitSpoolPrefix = "git-"
+const prepareJournalPrefix = "git-prepare-"
 
 func (a jobAgent) executeGit(ctx context.Context, order gitAssignment) {
 	if order.Acceptance != nil {
@@ -253,9 +396,31 @@ func (a jobAgent) executeGit(ctx context.Context, order gitAssignment) {
 		a.executeJournaledGit(ctx, order)
 		return
 	}
+	if order.Attempt > 0 {
+		a.executeInitialGitRetry(ctx, order)
+		return
+	}
 	dir := filepath.Join(a.spool.path, gitSpoolPrefix+order.ID)
 	if err := os.Mkdir(dir, 0o700); err != nil {
-		if !errors.Is(err, os.ErrExist) {
+		if errors.Is(err, os.ErrExist) {
+			// The spool lock and the Git execution slot exclude another local
+			// execution. A previous execution may have changed Git before exiting.
+			info, statErr := os.Lstat(dir)
+			if statErr != nil || !info.IsDir() {
+				log.Print("Git operation directory could not be verified")
+				return
+			}
+			var stored gitAssignment
+			var result gitResult
+			storedErr := loadRecord(dir, "order.json", &stored)
+			// A recovery-only delivery refers to the same original operation.
+			stored.RecoveryOnly = order.RecoveryOnly
+			if storedErr != nil || !reflect.DeepEqual(stored, order) ||
+				loadRecord(dir, "result.json", &result) != nil {
+				result = gitFailure("unclear", "Git preparation was interrupted without a confirmed local result. Check the revision branch and worktree before proceeding.", nil)
+			}
+			a.reportGit(ctx, dir, order, result)
+		} else {
 			log.Print("Git operation could not be recorded")
 		}
 		return
@@ -270,6 +435,138 @@ func (a jobAgent) executeGit(ctx context.Context, order gitAssignment) {
 		return
 	}
 	a.reportGit(ctx, dir, order, result)
+}
+
+// The spool and Git execution slot serialize local dispatch. Each authorized
+// attempt gets its own immutable order and result; legacy receipts stay intact.
+func (a jobAgent) executeInitialGitRetry(ctx context.Context, order gitAssignment) {
+	journal := filepath.Join(a.spool.path, prepareJournalPrefix+order.ID)
+	if err := os.Mkdir(journal, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return
+	}
+	if info, err := os.Lstat(journal); err != nil || !info.IsDir() || syncDirectory(a.spool.path) != nil {
+		return
+	}
+	dir := filepath.Join(journal, "attempt-"+strconv.Itoa(order.Attempt))
+	root := a.spool.root.Name()
+	var result gitResult
+	switch err := os.Mkdir(dir, 0o700); {
+	case errors.Is(err, os.ErrExist):
+		matches := initialGitOrderMatches(dir, order, order.Attempt)
+		if !matches && onlySpoolRecords(dir) {
+			// An empty publication never reached Git. Record its order and
+			// inspect without mutation, so an operator can authorize the next attempt.
+			matches = saveRecord(dir, "order.json", order) == nil
+		}
+		if !matches {
+			a.reportGit(ctx, dir, order, gitFailure("unclear", "The Git preparation journal does not match the authorized attempt.", nil))
+			return
+		}
+		if !missing(filepath.Join(dir, "result.json")) {
+			if loadRecord(dir, "result.json", &result) != nil {
+				result = gitFailure("unclear", "The Git preparation receipt is unreadable.", nil)
+			} else if result.Status == "succeeded" {
+				if result.Base == nil || *result.Base != order.Base || result.Detail != nil {
+					result = gitFailure("unclear", "The Git preparation receipt does not match the authorized base.", nil)
+				} else {
+					result = runGitAssignment(ctx, root, order, "", nil, true)
+				}
+			}
+			a.reportGit(ctx, dir, order, result)
+			return
+		}
+		check := order
+		check.RecoveryOnly = true
+		result = runGitAssignment(ctx, root, check, "", nil, false)
+	case err != nil:
+		return
+	default:
+		if syncDirectory(journal) != nil || saveRecord(dir, "order.json", order) != nil {
+			return
+		}
+		reconcile, safe := a.previousInitialGitResult(journal, order)
+		if !safe {
+			result = gitFailure("unclear", "An earlier Git preparation journal does not match the authorized assignment.", nil)
+		} else {
+			result = runGitAssignment(ctx, root, order, "", nil, reconcile)
+		}
+	}
+	if saveRecord(dir, "result.json", result) != nil {
+		log.Print("Git preparation retry result could not be recorded")
+		return
+	}
+	a.reportGit(ctx, dir, order, result)
+}
+
+func initialGitOrderMatches(dir string, order gitAssignment, attempt int) bool {
+	var stored gitAssignment
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || loadRecord(dir, "order.json", &stored) != nil || !stored.valid() ||
+		stored.Attempt != attempt {
+		return false
+	}
+	expected := order
+	expected.Attempt = attempt
+	expected.RecoveryOnly = stored.RecoveryOnly
+	if attempt == 0 {
+		if stored.Base == "" {
+			expected.Base = ""
+		}
+		if stored.Batch != nil && stored.Batch.MainBase == "" {
+			batch := *expected.Batch
+			batch.MainBase = ""
+			expected.Batch = &batch
+		}
+	}
+	return reflect.DeepEqual(stored, expected)
+}
+
+func (a jobAgent) previousInitialGitResult(journal string, order gitAssignment) (reconcile, safe bool) {
+	entries, err := os.ReadDir(journal)
+	if err != nil {
+		return false, false
+	}
+	legacy := filepath.Join(a.spool.path, gitSpoolPrefix+order.ID)
+	check := func(dir string, attempt int) bool {
+		if onlySpoolRecords(dir) {
+			return true
+		}
+		if !initialGitOrderMatches(dir, order, attempt) {
+			return false
+		}
+		var result gitResult
+		if missing(filepath.Join(dir, "result.json")) {
+			return true
+		}
+		if loadRecord(dir, "result.json", &result) != nil {
+			return false
+		}
+		switch result.Status {
+		case "succeeded":
+			if result.Base == nil || *result.Base != order.Base || result.Detail != nil {
+				return false
+			}
+			reconcile = true
+		case "failed", "unclear":
+		default:
+			return false
+		}
+		return true
+	}
+	if !missing(legacy) && !check(legacy, 0) {
+		return false, false
+	}
+	for _, entry := range entries {
+		name, found := strings.CutPrefix(entry.Name(), "attempt-")
+		attempt, err := strconv.Atoi(name)
+		if !found || err != nil || attempt < 2 || attempt > order.Attempt {
+			return false, false
+		}
+		if attempt < order.Attempt && !check(filepath.Join(journal, entry.Name()), attempt) {
+			return false, false
+		}
+	}
+	return reconcile, true
 }
 
 type gitReport struct {
@@ -291,19 +588,28 @@ func (a jobAgent) reportGit(ctx context.Context, dir string, order gitAssignment
 	}
 }
 
-func (a jobAgent) reportGitAttempt(ctx context.Context, dir, ack string, report gitReport) {
+func (a jobAgent) reportGitAttempt(ctx context.Context, dir, ack string, report gitReport) int {
 	// A DB failure must return to the pull loop for a fresh Git check. An
 	// uncertain HTTP outcome can be queried without applying the saved result.
 	body, err := json.Marshal(report)
-	if err == nil && a.sendReport(ctx, body) == http.StatusNoContent {
-		saveGitAck(dir, ack)
-		return
+	if err != nil {
+		return 0
 	}
-	a.checkGitReceipt(ctx, dir, ack, report)
+	status := a.sendReport(ctx, body)
+	if status == http.StatusNoContent {
+		saveGitAck(dir, ack)
+	} else if status != http.StatusBadRequest || report.Event != "acceptance_finished" {
+		a.checkGitReceipt(ctx, dir, ack, report)
+	}
+	return status
 }
 
 func (a jobAgent) checkGitReceipt(ctx context.Context, dir, ack string, report gitReport) {
 	report.ReceiptOnly = true
+	if report.Detail != nil {
+		detail := reportDetail(*report.Detail)
+		report.Detail = &detail
+	}
 	body, err := json.Marshal(report)
 	if err != nil {
 		return
@@ -375,7 +681,7 @@ func (a jobAgent) recoverGitReports(ctx context.Context, workers *sync.WaitGroup
 		return err
 	}
 	for _, entry := range entries {
-		for _, prefix := range []string{"git-accept-", "git-restart-", "git-release-"} {
+		for _, prefix := range []string{"git-accept-", "git-restart-", "git-release-", prepareJournalPrefix} {
 			id, matched := strings.CutPrefix(entry.Name(), prefix)
 			if matched && entry.IsDir() && uuidPattern.MatchString(id) {
 				event := "git_finished"

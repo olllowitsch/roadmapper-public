@@ -9,3 +9,6 @@ Agent-Ansible-Archiv enthält die Wheels und das innere external-agent-Archiv.
 Vor Install oder Update Wartungsfenster bestätigen und alle Jobs abschließen.
 Die Registrierung privat halten. Bei Unterbrechung dieselbe Auswahl mit resume
 fortsetzen. Anschließend Version, PID, UUID und bestätigten Pull prüfen.
+
+Für die versionierte Hostvorbereitung den optionalen Toolchain-Lock verwenden.
+[Agent-Toolchain](AGENT-TOOLCHAIN.md)

@@ -7,6 +7,7 @@ const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const path = '/api/import/readonly';
 const packetLimit = 2 * 1024 * 1024;
 const statuses = { Concept: 'concept', 'In Progress': 'in_progress', Accepted: 'accepted' };
+const validRoadmapNumber = number => Number.isInteger(number) && number > 0 && number <= 2147483647;
 
 function stableId(projectId, key) {
   // UUID v8: project-scoped SHA-256, with RFC variant and version bits set.
@@ -50,9 +51,12 @@ function exportRoadmap(markdown, sourceId, projectId, packetNumber) {
     if (level === '##') {
       const match = /^M(\d+) – (.+)$/.exec(headingText);
       milestone = undefined;
-      if (!match) continue;
+      if (!match) {
+        if (/^M[+-]?\d/.test(headingText)) throw new Error('Ungültige Meilenstein-Überschrift.');
+        continue;
+      }
       const number = Number(match[1]);
-      if (!number || number % 10 || seen.has('M' + number)) throw new Error('Ungültige Meilenstein-Nummer.');
+      if (!validRoadmapNumber(number) || seen.has('M' + number)) throw new Error('Ungültige Meilenstein-Nummer.');
       seen.add('M' + number);
       milestone = { id: id('milestone/' + number), number, title: match[2].trim(), description: body };
       packet.milestones.push(milestone);
@@ -63,7 +67,7 @@ function exportRoadmap(markdown, sourceId, projectId, packetNumber) {
     if (!match || !milestone || Number(match[1]) !== milestone.number) throw new Error('Ungültige Checkpoint-Überschrift.');
     const number = Number(match[2]);
     const key = milestone.number + '/' + number;
-    if (!number || number % 10 || seen.has(key)) throw new Error('Ungültige Checkpoint-Nummer.');
+    if (!validRoadmapNumber(number) || seen.has(key)) throw new Error('Ungültige Checkpoint-Nummer.');
     seen.add(key);
     const fields = labelFields(body);
     const status = /^(Concept|In Progress|Accepted) · Version (\d+\.\d+) · Revision 1$/.exec(fields.get('Status') ?? '');

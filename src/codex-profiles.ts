@@ -1,15 +1,16 @@
 import type { Client } from 'pg';
 import { ProjectError } from './projects.js';
 
-export type ReviewProfile = 'restricted' | 'isolated-tests';
-export type CodexProfile = ReviewProfile | 'development';
+export type ReviewProfile = 'restricted' | 'isolated-tests' | 'development-review' | 'administrative-review';
+export type CodexProfile = ReviewProfile | 'development' | 'development-db';
 
 export function readCodexProfile(value: unknown, kind: 'REVIEW'): ReviewProfile;
 export function readCodexProfile(value: unknown, kind: 'CODE' | 'REVIEW'): CodexProfile;
 export function readCodexProfile(value: unknown, kind: 'CODE' | 'REVIEW'): CodexProfile {
   if (value === 'restricted' || value === 'isolated-tests') return value;
-  if (kind === 'CODE' && value === 'development') return value;
-  const choices = kind === 'CODE' ? 'restricted, isolated-tests or development' : 'restricted or isolated-tests';
+  if (kind === 'CODE' && (value === 'development' || value === 'development-db')) return value;
+  if (kind === 'REVIEW' && (value === 'development-review' || value === 'administrative-review')) return value;
+  const choices = kind === 'CODE' ? 'restricted, isolated-tests, development or development-db' : 'restricted, isolated-tests, development-review or administrative-review';
   throw new ProjectError(400, `Unknown ${kind} execution profile. Use ${choices}.`);
 }
 
@@ -18,7 +19,7 @@ export function readCodexProfile(value: unknown, kind: 'CODE' | 'REVIEW'): Codex
 export function isolatedTestStatus(job: {
   job_type: string; executor: string; codex_profile?: string | null;
 }): 'blocked_unsupported' | null {
-  return job.executor === 'codex' && (job.job_type === 'CODE' || job.job_type === 'REVIEW') &&
+  return job.executor !== 'shell' && (job.job_type === 'CODE' || job.job_type === 'REVIEW') &&
     job.codex_profile === 'isolated-tests' ? 'blocked_unsupported' : null;
 }
 

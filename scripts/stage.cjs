@@ -82,6 +82,7 @@ try {
   // Keep the build identity in the staged tree so it travels with the verified archive.
   writeFileSync(join(release, 'release-build.json'), JSON.stringify({
     version,
+    ...(version === '3.0.0' && { schema: 61 }),
     buildId: identity ?? randomBytes(8).toString('hex'),
     ...(!installBuild && { builtAt: new Date().toISOString() }),
   }, null, 2) + '\n', { flag: 'wx' });

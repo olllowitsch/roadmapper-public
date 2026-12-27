@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -13,7 +14,9 @@ import (
 
 const developmentMarker = "/opt/roadmapper-development/enabled"
 const developmentBrowser = isolatedInstall + "/browser"
-const developmentTimeout = 45 * time.Minute
+
+// Planning HELPERs keep their fixed 10 minute bound; other runs use activeLimits (M10.70).
+const plannerTimeout = 10 * time.Minute
 
 // The operator opts the existing development host into this capability.
 func developmentAvailable() bool {
@@ -75,18 +78,26 @@ func developmentSourceSafe(root string, allowSymlinks bool, stop func() bool) bo
 // paths or read the agent spool. Test the actual CLI sandbox with a canary.
 const developmentIsolationProbe = `
 set -eu
+stage=identity
+trap 'status=$?; if [ "$status" -ne 0 ]; then printf "Sandbox probe failed at %s (exit %s)\n" "$stage" "$status" >&2; fi' 0
 [ "$(id -u)" -ne 0 ]
 [ "$(readlink /proc/self/ns/pid)" != "$1" ]
 grep -Eq '^NoNewPrivs:[[:blank:]]+1$' /proc/self/status
 grep -Eq '^CapEff:[[:blank:]]+0+$' /proc/self/status
 grep -Eq '^NSpid:[[:blank:]]+[0-9]+$' /proc/self/status
+stage=canary
 [ ! -r "$2" ]
+shift 2
+stage=protected-paths
+for path do
+ [ ! -r "$path" ] && [ ! -w "$path" ] || exit 1
+done
 `
 
-func checkDevelopmentSandbox(binary, directory string, env, policy []string, marker string) bool {
+func checkDevelopmentSandbox(binary, directory string, env, policy []string, diagnostics io.Writer, marker, comparisonHash string, inaccessible ...string) (string, *os.ProcessState) {
 	pid, err := os.Readlink("/proc/self/ns/pid")
 	if err != nil {
-		return false
+		return "cli_sandbox_pid_unavailable", nil
 	}
 	args := []string{"sandbox", "-P", "roadmapper", "--include-managed-config"}
 	for _, arg := range policy {
@@ -94,13 +105,62 @@ func checkDevelopmentSandbox(binary, directory string, env, policy []string, mar
 			args = append(args, arg)
 		}
 	}
-	args = append(args, "--", "/bin/sh", "-c", developmentIsolationProbe, "roadmapper-probe", pid, marker)
+	probe := developmentIsolationProbe
+	if comparisonHash != "" {
+		// Reject a policy that merely hides writes behind file mode bits.
+		probe += `
+stage=export-root
+test ! -w ..
+stage=base-export
+test -d ../base
+test ! -L ../base
+test ! -w ../base
+exec 3< ../base
+mount_id=$(awk '/^mnt_id:/ { print $2 }' /proc/self/fdinfo/3)
+test -n "$mount_id"
+awk -v id="$mount_id" '$1 == id && $6 ~ /(^|,)ro(,|$)/ { found=1 } END { exit !found }' /proc/self/mountinfo
+exec 3<&-
+stage=comparison-path
+test ! -L ../comparison.json
+test ! -w ../comparison.json
+exec 3< ../comparison.json
+stage=comparison-mount
+mount_id=$(awk '/^mnt_id:/ { print $2 }' /proc/self/fdinfo/3)
+test -n "$mount_id"
+awk -v id="$mount_id" '$1 == id && $6 ~ /(^|,)ro(,|$)/ { found=1 } END { exit !found }' /proc/self/mountinfo
+exec 3<&-
+stage=comparison-write
+if (exec 3>> ../comparison.json) 2>/dev/null; then exit 1; fi
+stage=comparison-hash
+test "$(sha256sum ../comparison.json)" = "` + comparisonHash + `  ../comparison.json"
+stage=comparison-chmod
+if chmod u+w ../comparison.json 2>/dev/null; then exit 1; fi
+`
+	}
+	probe += "\nprintf '%s\\n' 'Roadmapper isolation verified' >&2\n"
+	args = append(args, "--", "/bin/sh", "-c", probe, "roadmapper-probe", pid, marker)
+	args = append(args, inaccessible...)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Dir, cmd.Env = directory, env
+	cmd.Stderr = diagnostics
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
-	return cmd.Run() == nil
+	err = cmd.Run()
+	switch {
+	case err == nil:
+		return "", cmd.ProcessState
+	case ctx.Err() == context.DeadlineExceeded:
+		return "cli_sandbox_timeout", cmd.ProcessState
+	case cmd.ProcessState == nil:
+		return "cli_sandbox_start", nil
+	case cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled():
+		return "cli_sandbox_signal", cmd.ProcessState
+	case cmd.ProcessState.ExitCode() > 0:
+		return "cli_sandbox_exit", cmd.ProcessState
+	default:
+		return "cli_sandbox_incomplete", cmd.ProcessState
+	}
 }

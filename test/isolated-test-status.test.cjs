@@ -105,6 +105,35 @@ test('test reports bind approval, execution and digests before accepting a resul
 
 const { applyReport, parseReport } = require('../dist/jobs.js');
 const { requireIdleDevelopment } = require('../dist/acceptance.js');
+const { reviewDiagnosticsForDisplay, reviewDiagnosticsWithholdEvidence } = require('../dist/review-diagnostics.js');
+
+test('REVIEW CLI preflight diagnostics preserve process status and export findings', () => {
+  const id = '00000000-0000-0000-0000-000000000001';
+  const base = {
+    agent_id: id, job_id: id, execution_id: id, event: 'finished', exit_code: null,
+    final_sequence: 0, stdout_truncated: false, stderr_truncated: false, failure: 'sandbox_start_failed',
+    finished_at: '2026-12-12T19:19:55.688Z',
+  };
+  for (const [reason, status, detail] of [
+    ['cli_sandbox_exit', { process_exit: 17 }, 'CLI sandbox preflight returned a nonzero exit code'],
+    ['cli_sandbox_signal', { signal: 15 }, 'CLI sandbox preflight process ended on a signal'],
+  ]) {
+    const infrastructure = { source: 'exports', kind: 'infrastructure', reason, exit: 125, ...status };
+    const integrity = { source: 'exports', kind: 'integrity', reason: 'source_event', exit: 125,
+      path: 'candidate/transient.py', event: 'IN_CREATE', ...status };
+    for (const entries of [[infrastructure], [integrity, infrastructure]]) {
+      const { reviewDiagnostics, exitCode, failure, observation } = parseReport({ ...base, review_diagnostics: entries });
+      assert.deepEqual(reviewDiagnostics, entries);
+      assert.equal(exitCode, null);
+      assert.equal(failure, 'sandbox_start_failed');
+      assert.equal(observation, null);
+      assert.equal(reviewDiagnosticsWithholdEvidence(reviewDiagnostics), entries.length === 2);
+      assert.deepEqual(reviewDiagnosticsForDisplay(reviewDiagnostics).at(-1), { ...infrastructure, detail });
+    }
+    assert.throws(() => parseReport({ ...base, review_diagnostics: [{ ...infrastructure, stderr: 'synthetic private output' }] }),
+      { status: 400, message: 'Invalid private REVIEW test diagnostics.' });
+  }
+});
 
 test('parent timing covers test failure and active test blocks parent completion and acceptance', async () => {
   const agent = '00000000-0000-0000-0000-000000000001';
@@ -206,6 +235,7 @@ test('both dispatch directions apply same-agent path exclusions without filterin
   const agent = '00000000-0000-0000-0000-000000000001';
   const tree = '/workspace/roadmapper-revision';
   const development = {
+    job_type: 'CODE', definition_snapshot: { code_base: 'a'.repeat(40), code_revision: 'revision' },
     id: 'development', project_id: 'p1', checkpoint_revision_id: 'revision', workspace_id: 'workspace',
     git_operation_id: 'proof', working_directory: tree, codex_profile: 'restricted',
   };
@@ -221,8 +251,11 @@ test('both dispatch directions apply same-agent path exclusions without filterin
         assert.match(sql, /restart_helper_conflicts\(helper.executor, helper.working_directory, j.working_directory, j.working_directory\)/);
         return { rows: pendingDevelopment && !conflicts(activeHelper) ? [{ ...development, codex_profile: profile }] : [] };
       }
+      if (sql.includes('j.definition_snapshot AS snapshot')) return { rows: [{
+        job_type: 'CODE', snapshot: development.definition_snapshot, revision_id: 'revision', base_commit: 'a'.repeat(40),
+      }] };
       if (sql.includes('FROM public.checkpoint_revisions r')) return { rows: [{
-        id: 'proof', revision_id: 'revision', worktree: tree, agent_id: agent,
+        base_commit: 'a'.repeat(40), id: 'proof', revision_id: 'revision', worktree: tree, agent_id: agent,
       }] };
       if (sql.includes('WITH candidate')) {
         assert.match(sql, /development.assigned_agent_id = j.assigned_agent_id/);
@@ -231,7 +264,8 @@ test('both dispatch directions apply same-agent path exclusions without filterin
         assert.equal(params[0], agent);
         return { rows: pendingHelper && !(activeDevelopment && conflicts(pendingHelper)) ? [pendingHelper] : [] };
       }
-      if (sql.includes("failure = 'codex_profile_unsupported'")) {
+      if (sql.includes('failure = $2')) {
+        assert.deepEqual(params, [development.id, 'codex_profile_unsupported', '']);
         onUnsupported();
         return { rows: [] };
       }
@@ -241,7 +275,7 @@ test('both dispatch directions apply same-agent path exclusions without filterin
     },
   });
   const dispatch = (options, acceptDevelopment = false) =>
-    reserveJob(makeClient(options), agent, true, true, true, true, true, false, acceptDevelopment);
+    reserveJob(makeClient(options), agent, true, true, true, true, true, false, acceptDevelopment, false, false, true);
   for (const working_directory of [tree, '/workspace', tree + '/src', '/different']) {
     const activeHelper = { ...helper, working_directory, executor: working_directory === '/different' ? 'shell' : 'codex' };
     assert.equal(await dispatch({ activeHelper, pendingDevelopment: true }), undefined);

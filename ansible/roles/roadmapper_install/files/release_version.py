@@ -1,4 +1,6 @@
 """Canonical release names. Version ordering does not imply schema compatibility."""
+import hashlib
+from pathlib import Path
 import re
 
 # Shipped package history plus the separately named installer/Agent builds.
@@ -13,7 +15,9 @@ HISTORY = """
 90.40.r1.agent-management.rc1 90.40.r1.agent-management.rc2 90.40.r1.agent-management.rc3
 """.split()
 LEGACY = {"1.0.0-m" + name: i for i, name in enumerate(HISTORY)}
-BASE = "1.0.0-m90.40.r1.agent-management.rc1"
+INTERNAL_VERSION = "1.0.0-m90.40.r1.agent-management.rc1"
+PUBLIC_VERSION = "3.0.0"
+SCHEMA = 61
 
 
 def rank(version):
@@ -24,6 +28,8 @@ def rank(version):
         return 1, int(match[1])
     if version == "2.0.0":
         return 2, 0
+    if version == PUBLIC_VERSION:
+        return 3, 0
     raise ValueError(f"Unbekannte oder mehrdeutige Version: {version}")
 
 
@@ -32,8 +38,32 @@ def newer(source, target):
 
 
 def schema(version):
-    if version == "1.0.0-m90.40.r1.acceptance4":
-        return 20
-    if version == BASE or rank(version)[0] > 0:
-        return 27
-    raise ValueError(f"Unsupported controller release: {version}")
+    if version in (INTERNAL_VERSION, PUBLIC_VERSION):
+        return SCHEMA
+    raise ValueError(f"Unsupported controller release: {version}. V3 requires managed internal V3 or 3.0.0 on schema 061.")
+
+
+def migration_manifest():
+    records = [tuple(line.split("  ", 1)) for line in
+               Path(__file__).with_name("schema-061.sha256").read_text().splitlines()]
+    if len(records) != SCHEMA or any(
+        not re.fullmatch(r"[a-f0-9]{64}", digest) or not re.fullmatch(rf"{i:03d}_[a-z0-9_]+\.sql", name)
+        for i, (digest, name) in enumerate(records, 1)
+    ):
+        raise ValueError("Invalid bundled schema 061 manifest.")
+    return records
+
+
+def migration_history():
+    return [f"{i}|{name}" for i, (_, name) in enumerate(migration_manifest(), 1)]
+
+
+def check_migrations(directory):
+    records = migration_manifest()
+    paths = sorted(directory.glob("*.sql"))
+    if directory.is_symlink() or [p.name for p in paths] != [name for _, name in records]:
+        raise ValueError("Expected the complete schema 061 migration set (001–061).")
+    for path, (digest, _) in zip(paths, records):
+        if path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Schema 061 migration integrity mismatch: {path.name}.")
+    return paths

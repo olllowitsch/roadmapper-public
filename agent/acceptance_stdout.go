@@ -18,7 +18,7 @@ func (a jobAgent) purgeAcknowledgedStdout(ctx context.Context, request cancellat
 		if _, ok := identity(dir); !ok ||
 			loadRecord(dir, "ack.json", &acknowledged) != nil || !acknowledged ||
 			loadRecord(dir, "order.json", &job) != nil || job.ID != request.ID || job.ExecutionID != request.ExecutionID ||
-			job.Executor != "codex" || loadRecord(dir, "result.json", &result) != nil || strings.TrimSpace(result.Result) == "" {
+			job.Executor == "shell" || loadRecord(dir, "result.json", &result) != nil || strings.TrimSpace(result.Result) == "" {
 			return
 		}
 		if result.Stdout != nil {

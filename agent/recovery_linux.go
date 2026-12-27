@@ -127,6 +127,7 @@ func recoverExecution(dir, launch, boot string, group *controlGroup) {
 	var spawn bool
 	if loadRecord(dir, "spawn.json", &spawn) != nil || !spawn ||
 		loadRecord(dir, "start.json", &started) != nil {
+		recoverReviewPreparation(dir, launch, boot, group)
 		return
 	}
 	var runner executionProcess
@@ -146,6 +147,10 @@ func recoverExecution(dir, launch, boot string, group *controlGroup) {
 	// Recheck after the process-tree evidence: a supervisor may have
 	// saved a final report just before its service group disappeared.
 	if !errors.Is(loadRecord(dir, "result.json", &result), os.ErrNotExist) {
+		return
+	}
+	var order assignment
+	if loadRecord(dir, "order.json", &order) == nil && order.ReviewEnvironment && cleanupReview(dir) != nil {
 		return
 	}
 	entries, err := os.ReadDir(dir)

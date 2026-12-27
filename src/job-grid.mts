@@ -1,17 +1,36 @@
-import { DataGrid, LocalGridDataProvider, parseGridFilter, type DataGridColumn, type GridColumnState, type GridFilter } from '@brosoft/ui/grid';
+import type { JobReviewEvidence } from './review.js';
+import { gridPreferences } from './ui-storage.mjs';
+import { DataGrid, type AggregateColumn } from './grid-aggregates.mjs';
+import { LocalGridDataProvider, parseGridFilter, type DataGridColumn, type GridFilter } from '@brosoft/ui/grid';
 
-export type Job = {
+type StartResolution = ReturnType<typeof import('./ai-profiles.js').parseStartResolution>;
+
+export type Job = JobReviewEvidence & {
   id: string;
   title: string;
   status: string;
   job_type: string;
+  tokens?: ReturnType<typeof import('./usage.js').jobTokens>;
   executor: string;
+  provider?: string | null;
+  resolved_provider?: string | null;
+  execution_id?: string | null;
+  model?: string | null;
+  reasoning_effort?: string | null;
+  resolved?: StartResolution | { status: string };
+  observed?: import('./turn-evidence.js').TurnEvidence | { status: 'unknown' | 'not_applicable' };
   workspace_id: string;
+  imported_history?: boolean;
+  package_execution?: import('./code-packages.js').PackageBinding | null;
+  package_evidence?: Pick<ReturnType<typeof import('./code-packages.js').packageEvidence>, 'verified' | 'detail' | 'report'> &
+    { output_candidate: string | null };
+  package_state?: string | null;
   parent_job_id?: string | null;
   git_operation_id?: string | null;
   assigned_agent_id?: string;
   codex_profile?: string | null;
   session_id?: string | null;
+  session_binding?: { mode: string; source_job?: string | null; reason?: string | null } | null;
   resume_session_id?: string | null;
   created_at: string;
   started_at: string | null;
@@ -21,15 +40,160 @@ export type Job = {
   cancel_requested_at: string | null;
 };
 
+function reviewPassLabel(row: Job) {
+  const count = row.review_pass;
+  if (!count) return row.status === 'completed'
+    ? 'No evaluable candidate-bound review result.' : 'No completed review.';
+  const fraction = count.passed + '/' + count.total + ' criteria passed';
+  return count.historical ? 'Historical: ' + fraction + '. Does not count toward current acceptance.' : fraction;
+}
+
 export const missing = '–';
+
+export function startResolution(job: Job): StartResolution | undefined {
+  return job.resolved && 'model' in job.resolved ? job.resolved : undefined;
+}
+
+export const resolutionFields = ['model', 'reasoning_effort'] as const;
+
+const identityLabels = { model: 'Model', reasoning_effort: 'Reasoning' };
+
+function compactModel(value?: string) {
+  return value?.replace(/^(gpt-\d+(?:\.\d+)?)-(astra|sol|terra|luna|mini|nano|pro|codex(?:-mini|-max)?)$/, '$1 $2');
+}
+
+export function modelDisplay(job: Job) {
+  if (job.executor === 'shell') return { text: 'N/A', title: 'Model and reasoning are not applicable to shell jobs.' };
+  const resolved = startResolution(job);
+  const fields = resolutionFields.map(key => {
+    const field = resolved?.[key];
+    const name = identityLabels[key];
+    const full = field && 'value' in field ? field.value : job[key];
+    const source = field && 'value' in field ? field.source : undefined;
+    return {
+      value: key === 'model' ? compactModel(full ?? undefined) : full,
+      requested: Boolean(full && !source),
+      title: source ? name + ' resolved at start · ' + full + ' · ' + source
+        : full ? name + ' requested · ' + full + ' · start resolution unknown' : name + ' unknown',
+    };
+  });
+  const [model, reasoning] = fields;
+  let text = 'Unknown';
+  if (model.requested && reasoning.requested) {
+    text = 'Requested · ' + model.value + ' ' + reasoning.value;
+  } else if (model.value || reasoning.value) {
+    text = fields.map(field => (field.value || 'Unknown') + (field.requested ? ' (requested)' : '')).join(' ');
+  }
+  const title = fields.map(field => field.title);
+  const observed = job.observed && 'samples' in job.observed ? job.observed : undefined;
+  if (!observed?.samples.length) {
+    title.push('CLI turn evidence unknown');
+  } else {
+    const sample = observed.samples.find(turn => turn.model && turn.reasoning_effort) ?? observed.samples[0];
+    if (observed.changes.includes('model')) text = 'Multiple models';
+    else if (observed.changes.includes('reasoning_effort')) text = 'Reasoning changed';
+    else text = (observed.incomplete ? 'Partial' : 'Observed') + ' · ' +
+      (compactModel(sample.model) ?? 'Unknown') + ' ' + (sample.reasoning_effort ?? 'Unknown');
+    title.push(observed.incomplete ? 'Incomplete CLI turn evidence' : 'CLI turn evidence');
+    for (const key of resolutionFields) {
+      const values = observed.samples.flatMap(turn => turn[key] ? ['#' + turn.turn + ' ' + turn[key]] : []);
+      title.push('Observed ' + identityLabels[key].toLowerCase() + ' · ' + (values.join(' · ') || 'Unknown'));
+    }
+    if (observed.differs_from_resolved.length) {
+      title.push('Differs from start resolution · ' + observed.differs_from_resolved.map(key => identityLabels[key]).join(', '));
+    }
+  }
+  return { text, title: title.join('\n') };
+}
+
 export const label = (status: string) => status.charAt(0).toUpperCase() + status.slice(1);
-export const isActive = (job: Job) => job.status === 'queued' || job.status === 'running';
-export function jobStatusLabel(job: Job, hasIsolatedTest = false): string {
+export const isActive = (job: Pick<Job, 'status'>) => job.status === 'queued' || job.status === 'running';
+export function jobStatusLabel(job: Pick<Job, 'status' | 'cancel_requested_at'> & { executor?: string }, hasIsolatedTest = false): string {
   if (isActive(job) && job.cancel_requested_at) return 'Cancellation requested';
-  if (hasIsolatedTest && job.status === 'completed') return 'Completed · Codex succeeded';
+  if (hasIsolatedTest && job.status === 'completed') return job.executor === 'codex' ? 'Completed · Codex succeeded' : 'Completed · Executor succeeded';
   return label(job.status);
 }
-const pad = (value: number) => String(value).padStart(2, '0');
+type StatusJob = Pick<Job, 'job_type' | 'status' | 'cancel_requested_at' | 'package_state' | 'package_execution'> & JobReviewEvidence;
+
+export function visualJobStatus(job: StatusJob) {
+  if (job.job_type === 'REVIEW') return visualReviewStatus(job);
+  if (job.package_state === 'stale') return { status: 'unverified', title: 'Historical package evidence · Recheck required.' };
+  if (job.package_execution && job.status === 'completed') {
+    if (job.package_state === 'blocked') return { status: 'blocked', title: 'CODE package verification blocked.' };
+    if (job.package_state === 'paused') return { status: 'passed', title: 'Package verified · Workflow paused.' };
+    if (job.package_state === 'advanced' || job.package_state === 'finished')
+      return { status: 'passed', title: 'CODE package verified.' };
+  }
+  return { status: job.status, title: jobStatusLabel(job) };
+}
+
+function visualReviewStatus(job: StatusJob) {
+  if (job.status !== 'completed') return { status: job.status, title: jobStatusLabel(job) };
+  if (job.milestone_status) {
+    const count = job.review_pass;
+    const display = {
+      verified: { status: 'passed', label: 'verified' },
+      failed: { status: 'findings', label: 'failed' },
+      critical: { status: 'findings', label: 'critical' },
+      blocked: { status: 'blocked', label: 'blocked' },
+      manual_required: { status: 'manual_required', label: 'requires manual verification' },
+    };
+    const milestone = job.milestone_status;
+    const { status, label } = milestone === 'verified' && (!count || count.total < 1 || count.passed !== count.total)
+      ? { status: 'unverified', label: 'outcome unverified' }
+      : display[milestone as keyof typeof display] ?? { status: 'unverified', label: 'outcome unverified' };
+    const historical = job.milestone_historical;
+    return { status, title: [(historical ? 'Historical: ' : '') + 'Milestone REVIEW ' + label,
+      count && count.passed + '/' + count.total + ' criteria passed', 'Process completed.',
+      historical && 'Does not count toward current acceptance.'].filter(Boolean).join(' · ') };
+  }
+  const outcome = job.review_outcome;
+  const count = job.review_pass;
+  if (!outcome || !count || count.total < 1 ||
+      ![count.total, count.passed, outcome.blocked, outcome.failed].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      count.passed + outcome.blocked + outcome.failed > count.total) {
+    return { status: 'unverified', title: 'Review outcome unverified · Process completed.' };
+  }
+  const { blocked, failed, blockedReason } = outcome;
+  const manual = count.total - count.passed - blocked - failed;
+  const status = blocked ? 'blocked' : failed ? 'findings' : manual ? 'manual_required' : 'passed';
+  const label = blocked ? 'Review blocked' : failed ? 'Review completed with findings' :
+    manual ? 'Review requires manual verification' : 'Review passed';
+  const title = [count.historical ? 'Historical: ' + label : label, count.passed + '/' + count.total + ' criteria passed',
+    failed ? failed + ' FAIL' : '', blocked ? blocked + ' BLOCKED' : '', manual ? manual + ' MANUAL_REQUIRED' : '',
+    'Process completed.', count.historical ? 'Does not count toward current acceptance.' : '',
+    blocked ? blockedReason : ''].filter(Boolean).join(' · ');
+  return { status, title };
+}
+export function paintJobStatus(icon: HTMLElement, status: string, latest: boolean) {
+  if (icon.dataset.status !== status) {
+    icon.className = status === 'running' ? 'job-status dg-spinner' : 'job-status';
+    icon.dataset.status = status;
+  }
+  icon.toggleAttribute('data-latest', latest);
+}
+
+function latestCompletion(rows: readonly Job[]) {
+  let latest: Job | undefined;
+  for (const job of rows) {
+    if (job.status === 'running') return '';
+    if (job.finished_at && job.finished_at >= (latest?.finished_at ?? '')) latest = job;
+  }
+  return latest?.id ?? '';
+}
+
+// The list endpoint orders by creation time and ID. Reserve slots before
+// taking the newest remaining rows, then preserve that chronological order.
+export function jobSnapshot(rows: readonly Job[]) {
+  const latest = latestCompletion(rows);
+  const eligible = rows.filter(job => job.git_operation_id && (job.job_type === 'CODE' || job.job_type === 'REVIEW'));
+  const primary = eligible.findLast(job => job.job_type === 'CODE' && !job.parent_job_id);
+  const keep = new Set(eligible.filter(job => job === primary || job.status === 'running' || job.id === latest));
+  for (let i = eligible.length - 1; i >= 0 && keep.size < 5; i--) keep.add(eligible[i]);
+  return { rows, latest, tree: eligible.filter(job => keep.has(job)) };
+}
+
+const pad = (value: number | bigint) => String(value).padStart(2, '0');
 
 export function localTime(value: string | null): string {
   if (!value) return missing;
@@ -38,31 +202,95 @@ export function localTime(value: string | null): string {
     `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
+export function durationMs(start: string | null, end: string | null, running: boolean, now: number) {
+  if (!start || (!running && !end)) return null;
+  const ms = (end ? Date.parse(end) : now) - Date.parse(start);
+  return Number.isSafeInteger(ms) ? Math.max(ms, 0) : null;
+}
+
+export function formatDuration(ms: bigint) {
+  const seconds = ms / 1000n;
+  const hours = seconds / 3600n;
+  return (hours ? hours + 'h ' : '') + pad(seconds / 60n % 60n) + 'm ' + pad(seconds % 60n) + 's';
+}
+
 function duration(start: string | null, end: string | null, running: boolean): string {
-  if (!start || (!running && !end)) return missing;
-  const seconds = Math.max(0, Math.floor(((end ? Date.parse(end) : Date.now()) - Date.parse(start)) / 1000));
-  return `${pad(Math.floor(seconds / 60))}m ${pad(seconds % 60)}s`;
+  const ms = durationMs(start, end, running, Date.now());
+  return ms === null ? missing : formatDuration(BigInt(ms));
 }
 
 export function jobDuration(job: Pick<Job, 'started_at' | 'finished_at' | 'status'>): string {
   return duration(job.started_at, job.finished_at, job.status === 'running');
 }
 
-export function mountJobGrid(host: HTMLElement, titleFilterError: HTMLElement, select: (id: string) => void) {
-  const idWidth = 300;
+function tokenFormatter(locale?: string) {
+  const millions = new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  // Intl accepts exact decimal strings, including totals above 2^53.
+  return (tokens: bigint) => tokens > 0n && tokens < 10000n ? '<' + millions.format(0.01)
+    : millions.format(`${tokens}e-6` as `${number}`);
+}
+
+export function tokenDisplay(locale?: string) {
+  const exact = new Intl.NumberFormat(locale);
+  const format = tokenFormatter(locale);
+  return (job: Pick<Job, 'tokens' | 'executor' | 'status'>) => {
+    if (job.executor === 'shell') return { text: 'N/A', title: 'Token usage is not applicable to shell jobs.' };
+    const usage = job.tokens;
+    if (!usage) return { text: '—', title: isActive(job)
+      ? 'No final token measurement yet.' : 'No token measurement recorded for this job.' };
+
+    const { total, complete, input, cached, output, reasoning } = usage;
+    const count = (value?: number) => value === undefined ? 'unknown' : exact.format(value);
+    const title = [
+      total === null ? 'Job tokens unknown' : exact.format(BigInt(total)) + ' job tokens',
+      ...(!complete ? ['Partial measurement. Only attributable job tokens are shown.'] : []),
+      'Input ' + count(input) + ' (cached input ' + count(cached) + ')',
+      'Output ' + count(output) + ' (reasoning ' + count(reasoning) + ')',
+      ...(usage.sessionOnly ? ['Unallocated session counters are excluded.'] : []),
+    ].join(' · ');
+    if (total === null) return { text: '—', partial: true, title };
+    return { text: format(BigInt(total)), partial: !complete, title };
+  };
+}
+
+export const jobAggregates: Record<string, AggregateColumn<Job>> = {
+  duration: {
+    initial: 'SUM', unit: 'ms',
+    read(job, now) {
+      const live = job.status === 'running' && !job.finished_at;
+      const ms = durationMs(job.started_at, job.finished_at, live, now);
+      return { value: ms === null ? null : BigInt(ms), live };
+    },
+    format: ({ numerator }) => formatDuration(numerator),
+  },
+  tokens: {
+    initial: 'SUM', unit: 'tokens', missingText: '—',
+    read(job) {
+      if (job.executor === 'shell') return { value: null, notApplicable: true };
+      const total = job.tokens?.total;
+      return { value: total == null ? null : BigInt(total), partial: Boolean(job.tokens && !job.tokens.complete) };
+    },
+    format: ({ numerator }, locale) => tokenFormatter(locale)(numerator),
+  },
+};
+
+export function mountJobGrid(projectId: string, host: HTMLElement, titleFilterError: HTMLElement, select: (id: string) => void) {
+  const displayTokens = tokenDisplay();
+  let latest = '';
   const titleColumn = { key: 'title', caption: 'Title' };
   let lastValidTitle: GridFilter | null = null;
   let invalidTitle = false;
   const columns: DataGridColumn<Job>[] = [
     {
       key: 'status', caption: 'Status', width: 52, align: 'center',
+      value: row => visualJobStatus(row).status,
       render({ row }) {
         const icon = document.createElement('span');
-        icon.className = row.status === 'running' ? 'job-status dg-spinner' : 'job-status';
-        icon.dataset.status = row.status;
+        const { status, title } = visualJobStatus(row);
+        paintJobStatus(icon, status, row.id === latest);
         icon.setAttribute('role', 'img');
-        icon.setAttribute('aria-label', jobStatusLabel(row));
-        icon.title = jobStatusLabel(row);
+        icon.setAttribute('aria-label', title);
+        icon.title = title;
         return icon;
       },
     },
@@ -79,10 +307,25 @@ export function mountJobGrid(host: HTMLElement, titleFilterError: HTMLElement, s
       },
     },
     { key: 'job_type', caption: 'Type', width: 78 },
+    {
+      key: 'review_pass', caption: 'Pass', width: 64, align: 'center', sortable: false, filterable: false,
+      render({ row }) {
+        const count = row.review_pass;
+        if (row.job_type !== 'REVIEW') return missing;
+        const value = document.createElement('span');
+        value.textContent = count ? count.passed + '/' + count.total : missing;
+        value.title = reviewPassLabel(row);
+        value.setAttribute('role', 'img');
+        value.setAttribute('aria-label', value.title);
+        if (count?.historical) value.className = 'historical-review-pass';
+        return value;
+      },
+    },
     { key: 'executor', caption: 'Executor', width: 78 },
+    { key: 'provider', caption: 'Provider', width: 96, value: row => row.resolved_provider ?? row.provider ?? (row.executor === 'shell' ? 'N/A' : 'Unknown') },
     { key: 'created_at', caption: 'Created', width: 155, render: ({ row }) => localTime(row.created_at) },
     {
-      key: 'duration', caption: 'Duration', width: 87, align: 'right',
+      key: 'duration', caption: 'Duration', width: 116, align: 'right', sortable: false, filterable: false,
       render({ row }) {
         const value = document.createElement('span');
         if (row.status === 'running' && row.started_at) value.dataset.runningSince = row.started_at;
@@ -90,12 +333,66 @@ export function mountJobGrid(host: HTMLElement, titleFilterError: HTMLElement, s
         return value;
       },
     },
-    { key: 'id', caption: 'Job ID', width: idWidth, filterable: false, sortable: false, resizable: false },
+    {
+      key: 'tokens', caption: 'Tokens (Mio.)', width: 130, align: 'right', filterable: false,
+      value: row => row.tokens?.total,
+      compare: (a, b) => Number(BigInt(a as number | string) - BigInt(b as number | string)),
+      // Grid tooltips only appear on overflow. Keep the exact count available at any width.
+      tooltip: false,
+      render({ row }) {
+        const { text, title, partial } = displayTokens(row);
+        const value = document.createElement('span');
+        value.title = title;
+        if (!partial) {
+          value.textContent = text;
+          return value;
+        }
+        value.className = 'job-tokens-partial';
+        const number = document.createElement('span');
+        number.textContent = text;
+        const marker = document.createElement('strong');
+        marker.setAttribute('role', 'img');
+        marker.setAttribute('aria-label', 'Partial measurement');
+        marker.textContent = 'partial';
+        value.append(number, ' ', marker);
+        return value;
+      },
+    },
+    {
+      key: 'model', caption: 'Model', width: 174,
+      value: row => modelDisplay(row).text,
+      tooltip: ({ row }) => modelDisplay(row).title,
+      render({ row, formattedValue }) {
+        const value = document.createElement('span');
+        value.textContent = formattedValue;
+        value.title = modelDisplay(row).title;
+        return value;
+      },
+    },
+    { key: 'id', caption: 'Job ID', width: 300, filterable: false, sortable: false },
   ];
+  for (const column of columns) {
+    column.minWidth = 20;
+    column.maxWidth = Infinity;
+    column.tooltip ??= ({ row, formattedValue }) => {
+      switch (column.key) {
+        case 'created_at': return localTime(row.created_at);
+        case 'status': return visualJobStatus(row).title;
+        case 'duration': return jobDuration(row);
+        case 'review_pass': return row.job_type === 'REVIEW' ? reviewPassLabel(row) : missing;
+        default: return formattedValue;
+      }
+    };
+  }
   const provider = new LocalGridDataProvider<Job>([], columns);
   let visible: readonly Job[] = [];
   let requested: { id: string; fromTree: boolean } | undefined;
   let selected = '';
+  // Compare complete revision snapshots, never filtered/sorted results.
+  const known = new Set<string>();
+  let initialized = false;
+  const pending = new Set<string>();
+  let reveal: number[] = [];
 
   function setSelection(id: string) {
     if (selected === id) return;
@@ -106,6 +403,10 @@ export function mountJobGrid(host: HTMLElement, titleFilterError: HTMLElement, s
   function showTitleFilterError() {
     const input = host.querySelector<HTMLInputElement>('[data-dg-filter="title"]');
     if (!input) return;
+    if (!input.value.trim()) {
+      invalidTitle = false;
+      lastValidTitle = null;
+    }
     if (invalidTitle) {
       input.setAttribute('aria-invalid', 'true');
       input.setAttribute('aria-describedby', titleFilterError.id);
@@ -119,13 +420,9 @@ export function mountJobGrid(host: HTMLElement, titleFilterError: HTMLElement, s
     if (message !== titleFilterError.textContent) titleFilterError.textContent = message;
   }
 
-  function preserveColumnWidths(state: readonly GridColumnState[]) {
-    const previousWidth = state.reduce((width, column) => column.key === 'id' ? width : width + column.width, 0);
-    // Keep the original columns' share of the viewport when the fixed table stretches.
-    host.style.setProperty('--job-grid-min-width', 100 * (previousWidth + idWidth) / previousWidth + '%');
-  }
-
-  const grid = new DataGrid<Job>({
+  const grid: DataGrid<Job> = new DataGrid<Job>({
+    ...gridPreferences({ name: 'jobs', projectId }, columns, () => grid.getState().filterInputs),
+    aggregates: jobAggregates, compactSums: true,
     target: host, rowKey: 'id', layout: 'fill', paging: false, status: false, columns,
     selection: { mode: 'single', showCheckboxes: false, preserveOnQueryChange: true },
     messages: { empty: 'No jobs' },
@@ -142,35 +439,72 @@ export function mountJobGrid(host: HTMLElement, titleFilterError: HTMLElement, s
       setSelection(String(keys.values().next().value ?? ''));
     },
     onRowActivate: (_job, id) => grid.selectRow(id),
-    onColumnStateChange: preserveColumnWidths,
-    onLoad(result) { visible = result.rows; },
+    onLoad(result) {
+      visible = result.rows;
+      // Only a completed load can consume arrivals. A selection repaint or
+      // superseded reload must not discard them before filtering finishes.
+      if (pending.size) {
+        const indices = new Map(visible.map((row, i) => [row.id, i]));
+        reveal = [...pending].flatMap(id => indices.has(id) ? [indices.get(id)!] : []);
+        pending.clear();
+      }
+    },
     onRender() {
       showTitleFilterError();
-      if (!requested) return;
-      const { id, fromTree } = requested;
-      if (visible.some(job => job.id === id)) {
-        requested = undefined;
-        grid.selectRow(id);
-      } else if (fromTree && selected !== id) {
-        // A tree selection can open details while the grid's filters hide its row.
-        grid.clearSelection();
-        requested = { id, fromTree };
-        setSelection(id);
-      } else if (!fromTree) {
-        requested = undefined;
+      if (reveal.length) {
+        const rows = host.querySelectorAll<HTMLElement>('.dg-row');
+        const scroll = host.querySelector<HTMLElement>('.dg-scroll')!;
+        const top = scroll.getBoundingClientRect().top + scroll.clientTop;
+        const header = host.querySelector('thead')!.getBoundingClientRect().height;
+        const bottom = top + scroll.clientHeight - (host.querySelector('tfoot')?.getBoundingClientRect().height ?? 0);
+        for (const index of reveal) {
+          const bounds = rows[index].getBoundingClientRect();
+          if (bounds.top < top + header) scroll.scrollTop += Math.floor(bounds.top - top - header);
+          else if (bounds.bottom > bottom) scroll.scrollTop += Math.ceil(bounds.bottom - bottom);
+        }
+        reveal = [];
       }
+      if (requested) open(requested.id, requested.fromTree);
     },
   });
   grid.mount();
-  preserveColumnWidths(grid.getState().columns);
+
+  function open(id: string, fromTree = true) {
+    requested = undefined;
+    if (visible.some(row => row.id === id)) {
+      grid.selectRow(id);
+    } else if (fromTree) {
+      // Keep the detail selection while a filter hides the grid row.
+      grid.clearSelection();
+      requested = { id, fromTree };
+      setSelection(id);
+    }
+  }
 
   return {
-    show(rows: readonly Job[], id = '', fromTree = false) {
+    open,
+    show(snapshot: ReturnType<typeof jobSnapshot>, id = '', fromTree = false, ready = true) {
+      const { rows } = snapshot;
+      latest = snapshot.latest;
+      for (const row of rows) {
+        // Until the first SSE snapshot, rows can only be local POST results.
+        if (!known.has(row.id) && (initialized || !ready)) pending.add(row.id);
+        known.add(row.id);
+      }
+      initialized ||= ready;
       if (id) requested = { id, fromTree };
       provider.setRows(rows);
       void grid.reload();
     },
+    destroy() {
+      grid.destroy();
+      titleFilterError.textContent = '';
+    },
     reset() {
+      known.clear();
+      initialized = false;
+      reveal = [];
+      pending.clear();
       requested = undefined;
       visible = [];
       grid.clearSelection();
@@ -180,9 +514,15 @@ export function mountJobGrid(host: HTMLElement, titleFilterError: HTMLElement, s
       grid.applyResult({ rows: [], totalRows: 0 });
     },
     tick() {
+      grid.tickAggregates();
       for (const cell of host.querySelectorAll<HTMLElement>('[data-running-since]')) {
         const value = duration(cell.dataset.runningSince!, null, true);
-        if (cell.textContent !== value) cell.textContent = value;
+        if (cell.textContent !== value) {
+          cell.textContent = value;
+          const td = cell.closest('td')!;
+          td.dataset.dgTooltip = value;
+          if (td.title) td.title = value;
+        }
       }
     },
   };

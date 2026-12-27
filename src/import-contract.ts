@@ -1,4 +1,5 @@
 import { ProjectError } from './projects.js';
+import { isRoadmapNumber } from './roadmap-number.js';
 
 export const packetLimit = 2 * 1024 * 1024;
 export const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -42,11 +43,7 @@ export function parseJson(text: string): unknown {
 }
 
 const uuid: Rule = { sql: 'uuid', accepts: value => typeof value === 'string' && uuidPattern.test(value) };
-const integer: Rule = {
-  sql: 'integer', accepts: value => typeof value === 'number' && Number.isInteger(value) &&
-    value > 0 && value <= 2147483647,
-};
-const number: Rule = { ...integer, accepts: value => integer.accepts(value) && Number(value) % 10 === 0 };
+const integer: Rule = { sql: 'integer', accepts: isRoadmapNumber };
 const bool: Rule = { sql: 'boolean', accepts: value => typeof value === 'boolean' };
 const text = (max: number, accepts: (value: string) => boolean = () => true): Rule => ({
   sql: 'text', accepts: value => typeof value === 'string' && value.isWellFormed() &&
@@ -77,11 +74,11 @@ export const tables = {
     identity: ['project_id', 'version', 'sequence_number'],
   },
   milestones: {
-    table: 'milestones', rules: { id: uuid, number, title: line, description: markdown },
+    table: 'milestones', rules: { id: uuid, number: integer, title: line, description: markdown },
     identity: ['project_id'], timestamps: true,
   },
   checkpoints: {
-    table: 'checkpoints', rules: { id: uuid, milestone_id: uuid, number, title: line },
+    table: 'checkpoints', rules: { id: uuid, milestone_id: uuid, number: integer, title: line },
     identity: ['milestone_id'], timestamps: true,
   },
   checkpoint_versions: {

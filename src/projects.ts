@@ -1,3 +1,6 @@
+import { ProjectError } from './project-error.js';
+import { reconcileDevelopmentRun } from './development-runs.js';
+import type { Profiles, SessionMode } from './ai-profiles.js';
 import { requireNoRelease } from './product-releases.js';
 import { requireNoAcceptance } from './acceptance.js';
 import type { Client } from 'pg';
@@ -11,16 +14,14 @@ export type Project = {
   archived: boolean;
   created_at: Date;
   updated_at: Date;
+  session_modes?: Partial<Record<'CODE' | 'REVIEW', { mode: SessionMode; generation: string }>>;
+  quota_source?: string | null;
 };
 
 type ProjectFields = Pick<Project, 'name' | 'description'>;
 type ProjectChange = { action: 'edit'; fields: unknown } | { action: 'archive' | 'restore' };
 
-export class ProjectError extends Error {
-  constructor(readonly status: 400 | 401 | 403 | 404 | 409 | 410 | 503, message: string) {
-    super(message);
-  }
-}
+export { ProjectError };
 
 function projectFields(input: unknown): ProjectFields {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
@@ -42,7 +43,7 @@ function projectFields(input: unknown): ProjectFields {
 export function listProjects(includeArchived = false): Promise<Project[]> {
   return withDatabase(2000, async (client) => {
     const { rows } = await client.query<Project>(
-      `SELECT * FROM public.projects WHERE $1::boolean OR NOT archived
+      `SELECT id, name, description, readonly, archived, created_at, updated_at FROM public.projects WHERE $1::boolean OR NOT archived
        ORDER BY name, created_at, id`,
       [includeArchived],
     );
@@ -54,7 +55,7 @@ export function createProject(input: unknown): Promise<Project> {
   const { name, description } = projectFields(input);
   return withDatabase(2000, async (client) => {
     const { rows } = await client.query<Project>(
-      'INSERT INTO public.projects (name, description) VALUES ($1, $2) RETURNING *',
+      'INSERT INTO public.projects (name, description) VALUES ($1, $2) RETURNING id, name, description, readonly, archived, created_at, updated_at',
       [name, description],
     );
     return rows[0];
@@ -74,7 +75,7 @@ export function requireWritableProject(project: Pick<Project, 'readonly' | 'arch
   }
 }
 
-export function withLockedProject<T>(id: string, run: (client: Client, project: Project) => Promise<T>): Promise<T> {
+export function withLockedProject<T>(id: string, run: (client: Client, project: Project & { ai_profiles?: Profiles | null }) => Promise<T>): Promise<T> {
   return withDatabase(2000, async (client) => {
     await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     try {
@@ -83,6 +84,7 @@ export function withLockedProject<T>(id: string, run: (client: Client, project: 
       const project = current.rows[0];
       if (!project) throw new ProjectError(404, 'Project not found.');
       const result = await run(client, project);
+      await reconcileDevelopmentRun(client, id);
       await client.query('COMMIT');
       return result;
     } catch (error) {
@@ -117,7 +119,7 @@ export function changeProject(id: string, change: ProjectChange): Promise<Projec
     }
     const { rows } = await client.query<Project>(
       `UPDATE public.projects SET name = $2, description = $3, archived = $4,
-       updated_at = GREATEST(updated_at, clock_timestamp()) WHERE id = $1 RETURNING *`,
+       updated_at = GREATEST(updated_at, clock_timestamp()) WHERE id = $1 RETURNING id, name, description, readonly, archived, created_at, updated_at`,
       [id, fields?.name ?? project.name, fields?.description ?? project.description, change.action === 'archive'],
     );
     return rows[0];

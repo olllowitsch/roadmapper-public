@@ -4,6 +4,26 @@
   become: false
   gather_facts: false
   tasks:
+    - name: Prepare and verify the selected external Agent toolchain
+      when: agent_toolchain_lock is defined
+      tags: [never, toolchain]
+      block:
+        - name: Apply the versioned toolchain lock
+          ansible.builtin.command:
+            argv: >-
+              {{ [ansible_playbook_python, '-I', '-B', playbook_dir ~ '/roles/roadmapper_external_agent/files/toolchain.py',
+                  '--lock', agent_toolchain_lock, '--agent-archive', agent_archive,
+                  '--agent-version', agent_version, '--agent-sha256', agent_sha256]
+                 + (['--check'] if ansible_check_mode else [])
+                 + (['--maintenance-confirmed'] if agent_maintenance_confirmed | default(false) | bool else []) }}
+          check_mode: false
+          register: external_agent_toolchain
+          changed_when: "'changed' in external_agent_toolchain.stdout_lines"
+
+        - name: Show external Agent toolchain evidence
+          ansible.builtin.debug:
+            var: external_agent_toolchain.stdout_lines
+
     - name: Validate selection and manage only the external Agent
       ansible.builtin.command:
         argv: >-
@@ -14,6 +34,7 @@
              + (['--maintenance-confirmed'] if agent_maintenance_confirmed | default(false) | bool else [])
              + (['--credentials', agent_credential_file] if agent_credential_file is defined else [])
              + (['--ca', agent_ca_file] if agent_ca_file is defined else [])
+             + (['--toolchain-lock', agent_toolchain_lock] if agent_toolchain_lock is defined else [])
              + (['--workspace'] | product(agent_workspaces | default([])) | flatten) }}
       check_mode: false
       register: external_agent

@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 output=$(realpath -- "$1")
 source_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
-name=roadmapper-recovery-m50.50
+name=roadmapper-recovery-3.0.0-linux-amd64
 [[ ! -e $output/$name.tar.gz && ! -e $output/$name.tar.gz.sha256 ]] ||
     { echo 'Choose an output directory without this archive.' >&2; exit 1; }
 
@@ -15,6 +15,7 @@ cd "$source_dir"
 files=(
     ansible/ansible.cfg ansible/inventory.yml ansible/recovery.yml ansible/recovery-local.sh
     ansible/roles/roadmapper_install/files/{recovery,host,database,update,release_version}.py
+    ansible/roles/roadmapper_install/files/schema-061.sha256
     ansible/roles/roadmapper_install/templates/{site.conf,nginx.conf,database.env,roadmapper-agent.service}.j2
     config/{roadmapper,roadmapper-proxy}.service
     scripts/backup_{common,restore,database,retention}.py scripts/update-spool.py

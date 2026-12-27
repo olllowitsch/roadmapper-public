@@ -84,6 +84,22 @@ async function checkWorkspaceSave(client: Client, projectId: string, fields: Wor
   if (!profiles && [fields.code_profile, fields.review_profile].includes('isolated-tests')) {
     throw new ProjectError(409, 'Execution profiles require migration 022.');
   }
+  if (fields.review_profile === 'administrative-review' || fields.code_profile === 'development-db') {
+    if (!(await client.query('SELECT 1 FROM public.schema_migrations WHERE version=46')).rowCount) {
+      throw new ProjectError(409, 'Administrative test operations require migration 046.');
+    }
+    if (!fields.primary_workspace || !fields.repository_path || !fields.main_branch) {
+      throw new ProjectError(400, 'Administrative test operations require a primary Git workspace.');
+    }
+  }
+  if (fields.review_profile === 'development-review') {
+    if (!(await client.query('SELECT 1 FROM public.schema_migrations WHERE version=45')).rowCount) {
+      throw new ProjectError(409, 'Development REVIEW requires migration 045.');
+    }
+    if (!fields.primary_workspace || !fields.repository_path || !fields.main_branch) {
+      throw new ProjectError(400, 'Development REVIEW requires a primary Git workspace.');
+    }
+  }
   if (fields.code_profile === 'development' && !await hasDevelopmentProfile(client)) {
     throw new ProjectError(409, 'The development execution profile requires migration 026.');
   }
