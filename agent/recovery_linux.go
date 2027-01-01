@@ -150,7 +150,7 @@ func recoverExecution(dir, launch, boot string, group *controlGroup) {
 		return
 	}
 	var order assignment
-	if loadRecord(dir, "order.json", &order) == nil && order.ReviewEnvironment && cleanupReview(dir) != nil {
+	if loadRecord(dir, "order.json", &order) == nil && order.privateExport() && cleanupReview(dir) != nil {
 		return
 	}
 	entries, err := os.ReadDir(dir)

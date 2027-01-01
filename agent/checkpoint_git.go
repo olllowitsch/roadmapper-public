@@ -24,7 +24,14 @@ type batchCommit struct {
 	Tree     string `json:"tree"`
 }
 
+type restoreInput struct {
+	Head string `json:"head"`
+	Tree string `json:"tree"`
+}
+
 type privateBatchOrder struct {
+	Supersedes  string        `json:"supersedes,omitempty"`
+	Restore     *restoreInput `json:"restore,omitempty"`
 	Run         string        `json:"run"`
 	MainBase    string        `json:"main_base"`
 	Predecessor string        `json:"predecessor"`
@@ -37,6 +44,13 @@ func (batch *privateBatchOrder) ref(revision string) string {
 }
 
 func (batch *privateBatchOrder) valid(order gitAssignment) bool {
+	if batch.Supersedes != "" && (order.Acceptance == nil || len(batch.Chain) != 0 || !commitPattern.MatchString(batch.Supersedes)) {
+		return false
+	}
+	if r := batch.Restore; r != nil && (batch.Supersedes == "" || order.Acceptance.Apply ||
+		!commitPattern.MatchString(r.Head) || !commitPattern.MatchString(r.Tree)) {
+		return false
+	}
 	if !uuidPattern.MatchString(batch.Run) || batch.Run != strings.ToLower(batch.Run) ||
 		order.ReleaseTag != "" || order.Previous != "" || order.SetAside ||
 		(batch.MainBase != "" && !commitPattern.MatchString(batch.MainBase)) ||
@@ -75,7 +89,8 @@ func (batch *privateBatchOrder) valid(order gitAssignment) bool {
 
 type gitAssignment struct {
 	ID               string             `json:"id"`
-	Revision         string             `json:"revision_id"`
+	Run              string             `json:"milestone_run_id,omitempty"`
+	Revision         string             `json:"revision_id,omitempty"`
 	Workspace        string             `json:"workspace_directory"`
 	Repository       string             `json:"repository_path"`
 	Main             string             `json:"main_branch"`
@@ -91,7 +106,14 @@ type gitAssignment struct {
 	Attempt          int                `json:"attempt,omitempty"`
 }
 
+func (order gitAssignment) worktree() codeWorktree {
+	return codeWorktree{Run: order.Run, Revision: order.Revision, Workspace: order.Workspace, Repository: order.Repository, Base: order.Base}
+}
+
 func (order gitAssignment) valid() bool {
+	if order.Run != "" && (order.Batch != nil || order.ReleaseTag != "" || order.Previous != "" || order.SetAside) {
+		return false
+	}
 	if (order.Batch != nil && !order.Batch.valid(order)) || !uuidPattern.MatchString(order.ID) || order.ID != strings.ToLower(order.ID) {
 		return false
 	}
@@ -103,11 +125,12 @@ func (order gitAssignment) valid() bool {
 			order.Revision == "" && order.Previous == "" && order.Acceptance == nil && !order.SetAside &&
 			commitPattern.MatchString(order.Base) && order.Attempt > 0
 	}
-	return order.ReleaseTimestamp == "" && uuidPattern.MatchString(order.Revision) && order.Revision == strings.ToLower(order.Revision) &&
+	return order.ReleaseTimestamp == "" && order.worktree().validOwner() &&
 		(!order.SetAside || (order.Acceptance == nil && order.Previous == order.Revision)) &&
 		((order.Acceptance != nil && order.Previous == "" && commitPattern.MatchString(order.Base) && order.Attempt > 0 && order.Acceptance.valid()) ||
-			(order.Acceptance == nil && order.Previous == "" && ((order.Attempt == 0 && (order.Base == "" || commitPattern.MatchString(order.Base))) ||
-				(order.Attempt >= 2 && order.Batch != nil && commitPattern.MatchString(order.Batch.MainBase) && commitPattern.MatchString(order.Base)))) ||
+			(order.Acceptance == nil && order.Previous == "" && ((order.Attempt == 0 || order.Attempt >= 2 && order.Batch == nil) &&
+				(order.Base == "" || commitPattern.MatchString(order.Base)) ||
+				order.Attempt >= 2 && order.Batch != nil && commitPattern.MatchString(order.Batch.MainBase) && commitPattern.MatchString(order.Base))) ||
 			(order.Acceptance == nil && uuidPattern.MatchString(order.Previous) && order.Previous == strings.ToLower(order.Previous) &&
 				(order.Previous != order.Revision || order.SetAside) && commitPattern.MatchString(order.Base) && order.Attempt > 0))
 }
@@ -292,9 +315,11 @@ func runGitAssignment(ctx context.Context, root string, order gitAssignment, jou
 		return failed("The configured main branch does not match the last accepted or published commit.")
 	}
 
-	branch := "roadmapper/" + order.Revision
-	branchRef := "refs/heads/" + branch
-	target := filepath.Join(order.Workspace, "roadmapper-"+order.Revision)
+	proof := order.worktree()
+	proof.Base = base
+	branchRef := proof.branch()
+	branch := strings.TrimPrefix(branchRef, "refs/heads/")
+	target := proof.path()
 	unclear := func(detail string) gitResult { return gitFailure("unclear", detail, &base) }
 	// Prove absence of all three artifacts. Git may leave an administrative
 	// registration even if the checkout directory and branch are both absent.
@@ -364,9 +389,7 @@ func runGitAssignment(ctx context.Context, root string, order gitAssignment, jou
 	}
 	actual, direct := directRevisionRef(git, branchRef)
 	present, valid := registration()
-	verified := order
-	verified.Base = base
-	if !direct || actual != base || !present || !valid || !linkedRevision(ctx, verified, order.Revision, target) {
+	if !direct || actual != base || !present || !valid || !linkedWorktree(ctx, proof, target) {
 		return unclear("The revision branch and worktree registration could not be verified.")
 	}
 	head, headErr := worktree("symbolic-ref", "--quiet", "HEAD")
@@ -466,9 +489,11 @@ func (a jobAgent) executeInitialGitRetry(ctx context.Context, order gitAssignmen
 			if loadRecord(dir, "result.json", &result) != nil {
 				result = gitFailure("unclear", "The Git preparation receipt is unreadable.", nil)
 			} else if result.Status == "succeeded" {
-				if result.Base == nil || *result.Base != order.Base || result.Detail != nil {
+				if result.Base == nil || !commitPattern.MatchString(*result.Base) ||
+					order.Base != "" && *result.Base != order.Base || result.Detail != nil {
 					result = gitFailure("unclear", "The Git preparation receipt does not match the authorized base.", nil)
 				} else {
+					order.Base = *result.Base
 					result = runGitAssignment(ctx, root, order, "", nil, true)
 				}
 			}
@@ -508,10 +533,13 @@ func initialGitOrderMatches(dir string, order gitAssignment, attempt int) bool {
 	expected := order
 	expected.Attempt = attempt
 	expected.RecoveryOnly = stored.RecoveryOnly
+	if (stored.Batch == nil) != (expected.Batch == nil) {
+		return false
+	}
+	if attempt < order.Attempt && stored.Base == "" {
+		expected.Base = ""
+	}
 	if attempt == 0 {
-		if stored.Base == "" {
-			expected.Base = ""
-		}
 		if stored.Batch != nil && stored.Batch.MainBase == "" {
 			batch := *expected.Batch
 			batch.MainBase = ""

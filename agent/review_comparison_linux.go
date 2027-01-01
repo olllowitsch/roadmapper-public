@@ -43,8 +43,10 @@ type reviewChange struct {
 	BaseBytes *[]byte      `json:"base_base64,omitempty"`
 }
 type reviewComparison struct {
+	Exports  *exportProof   `json:"acceptance_exports,omitempty"`
 	Version  int            `json:"version"`
-	Revision string         `json:"revision"`
+	Run      string         `json:"milestone_run_id,omitempty"`
+	Revision string         `json:"revision,omitempty"`
 	Base     string         `json:"base_commit"`
 	BaseTree string         `json:"base_tree"`
 	Head     string         `json:"candidate_head"`
@@ -189,7 +191,7 @@ func changeStatus(old, next *reviewEntry) string {
 	}
 }
 
-func (r *reviewCopy) export(ctx context.Context, job assignment, head, tree string, stop func() bool) error {
+func (r *reviewCopy) withGitObjects(ctx context.Context, job assignment, tree string, stop func() bool, read func(*reviewBatch) error) error {
 	cmd := r.git(ctx, job.Worktree.Repository, "cat-file", "--batch")
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -206,6 +208,122 @@ func (r *reviewCopy) export(ctx context.Context, job assignment, head, tree stri
 		}
 	}()
 	b := reviewBatch{in, bufio.NewReader(out), stop, len(tree), comparisonLimit}
+	if err := read(&b); err != nil {
+		return err
+	}
+	if in.Close() != nil || cmd.Wait() != nil || stop() {
+		return errTestInput
+	}
+	return nil
+}
+
+// Export only the private index tree. In particular do not use git archive
+// (export-ignore / export-subst) or a checkout with smudge filters.
+func (r *reviewCopy) exportCode(ctx context.Context, job assignment, tree string, root *os.File) error {
+	return r.withGitObjects(ctx, job, tree, func() bool { return ctx.Err() != nil }, func(b *reviewBatch) error {
+		entries := map[string]*reviewEntry{}
+		if err := b.walk(tree, "", entries); err != nil {
+			return err
+		}
+		budget := int64(reviewBlobLimit)
+		for path, entry := range entries {
+			if path == "node_modules" {
+				return errTestInput
+			}
+			if entry.Mode != "040000" {
+				if _, err := b.exportBlob(root, path, entry, &budget, nil); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (r *reviewCopy) export(ctx context.Context, job assignment, head, tree string, stop func() bool) error {
+	var manifest reviewComparison
+	err := r.withGitObjects(ctx, job, tree, stop, func(b *reviewBatch) error {
+		if err := r.exportComparison(job, head, tree, b, &manifest); err != nil {
+			return err
+		}
+		if order := job.MilestoneReview; order != nil {
+			if err := b.acceptanceProof(job, &manifest); err != nil {
+				return err
+			}
+			return r.exportCheckpoints(b, order.Chain[:len(order.Chain)-1])
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(manifest)
+	if err != nil || len(data) > comparisonLimit {
+		return errTestInput
+	}
+	file, err := os.OpenFile(comparisonPath(r.source), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0400)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(data)
+	if file.Close() != nil || err != nil {
+		return errTestInput
+	}
+	r.acceptanceVerified = manifest.Exports != nil
+	r.comparisonHash = fmt.Sprintf("%x", sha256.Sum256(data))
+	if !r.validComparison() || stop() {
+		return errTestInput
+	}
+	return nil
+}
+
+// All intermediate trees share one additional blob, metadata and entry
+// budget. Reuse the same verified cat-file stream and raw blob exporter.
+func (r *reviewCopy) exportCheckpoints(b *reviewBatch, chain []batchCommit) error {
+	b.metadata = comparisonLimit
+	budget, remaining := int64(reviewBlobLimit), 100000
+	r.checkpoints = make(map[string]map[string]reviewFile, len(chain))
+	for i, entry := range chain {
+		tree, err := b.commitTree(entry.Commit)
+		if err != nil || tree != entry.Tree {
+			return errTestInput
+		}
+		entries := map[string]*reviewEntry{}
+		if err = b.walk(tree, "", entries); err != nil {
+			return err
+		}
+		remaining -= len(entries)
+		if remaining < 0 {
+			return fmt.Errorf("milestone export entry limit exceeded: %w", errTestInput)
+		}
+		role := checkpointRole(i)
+		path := filepath.Join(filepath.Dir(r.source), role)
+		if err = os.Mkdir(path, 0700); err != nil {
+			return err
+		}
+		root, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		files := map[string]reviewFile{}
+		for name, item := range entries {
+			if item.Mode == "040000" {
+				continue
+			}
+			files[name], err = b.exportBlob(root, name, item, &budget, nil)
+			if err != nil {
+				break
+			}
+		}
+		if root.Close() != nil || err != nil {
+			return fmt.Errorf("milestone export %s failed: %w", role, errTestInput)
+		}
+		r.checkpoints[role] = files
+	}
+	return nil
+}
+
+func (r *reviewCopy) exportComparison(job assignment, head, tree string, b *reviewBatch, manifest *reviewComparison) error {
 	base := job.Worktree.Base
 	baseTree, err := b.commitTree(base)
 	if err != nil {
@@ -213,8 +331,8 @@ func (r *reviewCopy) export(ctx context.Context, job assignment, head, tree stri
 	}
 	r.baseTree = baseTree
 	if head != base {
-		if _, err = b.commitTree(head); err != nil {
-			return err
+		if actual, err := b.commitTree(head); err != nil || job.sealedCandidate() != nil && actual != tree {
+			return errTestInput
 		}
 	}
 	old, next := map[string]*reviewEntry{}, map[string]*reviewEntry{}
@@ -226,7 +344,7 @@ func (r *reviewCopy) export(ctx context.Context, job assignment, head, tree stri
 	}
 	paths := maps.Clone(old)
 	maps.Copy(paths, next)
-	manifest := reviewComparison{Version: 1, Revision: job.Worktree.Revision, Base: base, BaseTree: baseTree, Head: head, Tree: tree, Paths: []reviewChange{}}
+	*manifest = reviewComparison{Version: 1, Run: job.Worktree.Run, Revision: job.Worktree.Revision, Base: base, BaseTree: baseTree, Head: head, Tree: tree, Paths: []reviewChange{}}
 	header, err := json.Marshal(manifest)
 	if err != nil {
 		return err
@@ -278,25 +396,6 @@ func (r *reviewCopy) export(ctx context.Context, job assignment, head, tree stri
 		if err := manifest.appendChange(change, &remaining); err != nil {
 			return fmt.Errorf("comparison JSON byte budget exceeded: %w", err)
 		}
-	}
-	if in.Close() != nil || cmd.Wait() != nil || stop() {
-		return errTestInput
-	}
-	data, err := json.Marshal(manifest)
-	if err != nil || len(data) > comparisonLimit {
-		return errTestInput
-	}
-	file, err := os.OpenFile(comparisonPath(r.source), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0400)
-	if err != nil {
-		return err
-	}
-	_, err = file.Write(data)
-	if file.Close() != nil || err != nil {
-		return errTestInput
-	}
-	r.comparisonHash = fmt.Sprintf("%x", sha256.Sum256(data))
-	if !r.validComparison() || stop() {
-		return errTestInput
 	}
 	return nil
 }
@@ -372,11 +471,12 @@ func (r *reviewCopy) validComparison() bool {
 		return false
 	}
 	defer root.Close()
-	names, err := root.Readdirnames(4)
-	if err != nil || len(names) != 3 || !slices.Contains(names, "base") || !slices.Contains(names, "candidate") || !slices.Contains(names, "comparison.json") {
+	trees := r.exportTrees()
+	names, err := root.Readdirnames(len(trees) + 2)
+	if err != nil || len(names) != len(trees)+1 || !slices.Contains(names, "comparison.json") {
 		return false
 	}
-	for _, name := range []string{"base", "candidate"} {
+	for name := range trees {
 		source, err := openTestChild(root, name, testMount(root), true)
 		if err != nil {
 			return false

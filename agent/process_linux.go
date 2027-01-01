@@ -97,11 +97,13 @@ func runWithGrace(cmd *exec.Cmd, cancelled func() bool, grace func() time.Durati
 	}
 	started(cmd.Process.Pid)
 	// Stop and join the private runner before the subreaper takes over wait4.
+	cancelRunner := func() {}
 	stopRunner := func() {}
 	if serve != nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() { defer close(done); serve(ctx) }()
+		cancelRunner = cancel
 		stopRunner = func() { cancel(); <-done }
 		defer stopRunner()
 	}
@@ -155,6 +157,9 @@ func runWithGrace(cmd *exec.Cmd, cancelled func() bool, grace func() time.Durati
 			}
 		}
 		if cancelled() {
+			// A TERM grace period is for draining the executor only. Stop
+			// accepting runner work as soon as the job is stopped.
+			cancelRunner()
 			period := time.Duration(0)
 			if grace != nil && !rootWaited {
 				period = grace()
@@ -184,9 +189,9 @@ func (a jobAgent) startSupervisor(dir string, job assignment, done chan struct{}
 	}
 	valid := err == nil
 	if valid && job.Worktree != nil {
-		if job.MilestoneReview != nil {
+		if job.sealedCandidate() != nil {
 			valid = job.Worktree.Workspace != a.spool.root.Name() && within(a.spool.root.Name(), job.Worktree.Workspace) &&
-				job.MilestoneReview.matches(workspace, job.Worktree)
+				job.sealedCandidate().matches(workspace, job.Worktree)
 		} else {
 			valid = verifyCodeWorktree(a.spool.root.Name(), workspace, job)
 		}
@@ -207,12 +212,7 @@ func (a jobAgent) startSupervisor(dir string, job assignment, done chan struct{}
 	if saveRecord(dir, "spawn.json", true) != nil {
 		return false
 	}
-	cmd := workspaceSupervisorCommand(dir, workspace)
-	limits := a.limits
-	if limits.total == 0 {
-		limits = defaultExecutionLimits()
-	}
-	cmd.Env = append(cmd.Env, limits.environment())
+	cmd := a.workspaceSupervisorCommand(dir, workspace)
 	if job.Profile != nil && administrativeProfile(*job.Profile) && a.testDBBroker != "" {
 		cmd.Env = append(cmd.Env, "ROADMAP_TEST_DB_BROKER="+a.testDBBroker, "ROADMAP_TEST_DB_AGENT="+strings.ToLower(a.id))
 	}
@@ -235,9 +235,9 @@ func (a jobAgent) startSupervisor(dir string, job assignment, done chan struct{}
 	return true
 }
 
-func workspaceSupervisorCommand(dir string, workspace *os.File) *exec.Cmd {
+func (a jobAgent) workspaceSupervisorCommand(dir string, workspace *os.File) *exec.Cmd {
 	cmd := exec.Command("/proc/self/exe", "--supervise-helper", dir)
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), a.limits.environment()}
 	// Pass the exact descriptor checked by the agent as fd 3.
 	cmd.ExtraFiles = []*os.File{workspace}
 	return cmd
@@ -304,6 +304,7 @@ func supervise(dir string) error {
 		result.LaunchID = launch
 	}
 	result.OutputCount = &capture.count
+	result.fitUsageHistory()
 	if job.Test != nil {
 		if result.CodexFinishedAt != "" {
 			result.CodexFinishedAt = max(started, result.CodexFinishedAt)
@@ -327,4 +328,32 @@ func supervise(dir string) error {
 		result.FinishedAt = max(result.FinishedAt, stamp())
 	}
 	return saveRecord(dir, "result.json", result)
+}
+
+// Bound post-model checks by their own deadline and the same operator stop
+// as the CLI. This includes time blocked on a socket or in CommandContext.
+func jobStepContext(duration time.Duration, cancelled func() bool) (context.Context, context.CancelFunc) {
+	ctx, stop := context.WithTimeout(context.Background(), duration)
+	if cancelled() {
+		stop()
+		return ctx, stop
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(processPoll)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if cancelled() {
+					stop()
+					return
+				}
+			}
+		}
+	}()
+	return ctx, func() { stop(); <-done }
 }

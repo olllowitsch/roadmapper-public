@@ -6,6 +6,7 @@ import { stopRunsForDisabledAgent } from './development-runs.js';
 import { pauseOfflineSource, quotaSourceOffline } from './quota.js';
 import { saveHealth } from './health.js';
 import { AgentProvisioningError } from './agent-provisioning-diagnostics.js';
+import { isPermitActor, type OperatorActor } from './operator-actor.js';
 
 export type Agent = {
   id: string;
@@ -111,18 +112,54 @@ export async function createAgent(value: unknown, session: string): Promise<{ id
   return { id, token };
 }
 
-// Local provisioning may explicitly recover a disabled agent. A stale browser must never unlock it.
-export async function changeAgent(id: string, digest: Buffer | null, session?: string): Promise<void> {
+export function activeAgentJobs(client: Client, id: string) {
+  return client.query(`SELECT id FROM public.jobs WHERE assigned_agent_id=$1
+    AND (status='running' OR (status='queued' AND
+      (launch_id IS NOT NULL OR (execution_id IS NOT NULL AND NOT managed_execution))))`, [id]);
+}
+
+// Only the two-argument local provisioning command has emergency powers.
+// An explicitly missing actor must fail closed even when called from JS.
+export async function changeAgent(id: string, digest: Buffer | null, ...authorization: [] | [actor: OperatorActor]) {
+  const local = authorization.length === 0;
+  const [actor] = authorization;
+  let interrupted: string[] = [];
   await writeAgentProvisioning(digest ? 'rotation_write_failed' : 'disable_write_failed', async client => {
-    if (session !== undefined) await identifyOperator(client, session);
+    if (!local) {
+      if (typeof actor === 'string' && actor) await identifyOperator(client, actor);
+      else if (digest !== null || !isPermitActor(actor)) throw new AgentProvisioningError('session_expired');
+    }
     try {
       const result = digest
         ? await client.query(
           `UPDATE public.agents SET token_sha256 = $2, enabled = true, last_seen_at = NULL
-           WHERE id = $1 AND token_sha256 <> $2 AND (enabled OR $3)`, [id, digest, session === undefined])
+           WHERE id = $1 AND token_sha256 <> $2 AND (enabled OR $3)`, [id, digest, local])
         : await client.query('UPDATE public.agents SET enabled = false WHERE id = $1', [id]);
       if (!result.rowCount) throw new AgentProvisioningError(digest ? 'rotation_conflict' : 'agent_missing');
-      if (!digest) await stopRunsForDisabledAgent(client, id);
+      if (!digest) {
+        // UPDATE waits for withAgent's reservation/launch/report transaction.
+        // Read again under that lock. A grant can precede started, and a
+        // legacy delivery needs no grant at all. A conflict rolls back the
+        // disable and its lifecycle event together.
+        const active = await activeAgentJobs(client, id);
+        if (active.rowCount && !local) throw new AgentProvisioningError('agent_busy');
+        await stopRunsForDisabledAgent(client, id, !!active.rowCount);
+        if (active.rowCount) {
+          // Local emergency revocation closes the controller order only.
+          // Retain received output and the execution identity. No synthetic
+          // exit, result, agent report, completion handler or Git cleanup.
+          const cancelled = await client.query(`UPDATE public.jobs j SET status='cancelled',
+            cancel_requested_at=coalesce(cancel_requested_at,clock_timestamp()),
+            finished_at=greatest(started_at,clock_timestamp()),
+            stdout=(SELECT string_agg(content,''::bytea ORDER BY sequence_number) FROM public.job_outputs
+              WHERE job_id=j.id AND stream='stdout'),
+            stderr=(SELECT string_agg(content,''::bytea ORDER BY sequence_number) FROM public.job_outputs
+              WHERE job_id=j.id AND stream='stderr'),
+            stdout_truncated=true, stderr_truncated=true
+            WHERE id=ANY($1::uuid[]) AND status IN ('queued','running') RETURNING id`, [active.rows.map(row => row.id)]);
+          interrupted = cancelled.rows.map(row => row.id);
+        }
+      }
     } catch (error) {
       if (error instanceof DatabaseError && error.code === '23505' && error.constraint === 'agents_token_sha256_key') {
         throw new AgentProvisioningError('rotation_conflict');
@@ -130,6 +167,7 @@ export async function changeAgent(id: string, digest: Buffer | null, session?: s
       throw error;
     }
   });
+  return interrupted;
 }
 
 export function listAgents(): Promise<Agent[]> {
@@ -152,10 +190,10 @@ export async function readAgents(client: Client, ids?: string[], observedAt?: Da
 }
 
 export function withAgent<T>(
-  id: string, token: string, heartbeat: { version: string; os: string; health?: unknown } | undefined, run: (client: Client) => Promise<T>,
+  id: string, token: string, heartbeat: { version: string; os: string; health?: unknown } | undefined, run: (client: Client) => Promise<T>, readOnly = false,
 ): Promise<{ result: T } | undefined> {
   return withDatabase(2000, async client => {
-    await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+    await client.query(readOnly ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN ISOLATION LEVEL READ COMMITTED');
     try {
       const values = [id, agentDigest(token)];
       const authenticated = heartbeat
@@ -168,7 +206,7 @@ export function withAgent<T>(
              last_seen_at=GREATEST(previous.last_seen_at, clock_timestamp())
            FROM previous WHERE a.id=previous.id RETURNING previous.last_seen_at AS previous_seen`, [...values, heartbeat.version, heartbeat.os])
         : await client.query(
-          'SELECT id FROM public.agents WHERE id = $1 AND token_sha256 = $2 AND enabled FOR SHARE', values);
+          'SELECT id FROM public.agents WHERE id = $1 AND token_sha256 = $2 AND enabled' + (readOnly ? '' : ' FOR SHARE'), values);
       if (heartbeat && authenticated.rowCount && quotaSourceOffline(authenticated.rows[0].previous_seen, Date.now())) {
         await pauseOfflineSource(client, id);
       }

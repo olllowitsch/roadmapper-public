@@ -11,7 +11,7 @@ func validTestRequirements(value string) bool {
 	seen := map[string]bool{}
 	for _, part := range strings.Split(value, ",") {
 		switch part {
-		case "python", "blender", "openblas", "chromium", "npm", "go", "postgresql":
+		case "node", "tsc", "python", "blender", "openblas", "chromium", "npm", "go", "postgresql":
 		default:
 			return false
 		}
@@ -44,6 +44,15 @@ runtime_ready() {
     export ROADMAP_TEST_OUTPUT="$TMPDIR/output"
     export ROADMAP_BLENDER_PYTHON_SETUP='import sys; sys.dont_write_bytecode = True'
     mkdir -p "$PYTHONPYCACHEPREFIX" "$XDG_CACHE_HOME" "$ROADMAP_TEST_OUTPUT" 2>/dev/null || runtime_failed temp
+    case "$requested" in
+      *,node,*|*,tsc,*)
+        "${ROADMAP_NODE:-/usr/bin/node}" -e 'process.exit(6*7===42?0:1)' </dev/null >/dev/null 2>&1 || runtime_failed node ;;
+    esac
+    case "$requested" in
+      *,tsc,*)
+        # The manager checks all configured lockfiles, including nested projects.
+        [ "${ROADMAP_LOCKED_TSC:-}" = 1 ] || "${ROADMAP_NODE:-/usr/bin/node}" -e 'const p=JSON.parse(require("fs").readFileSync("package-lock.json")); if (!p.packages?.["node_modules/typescript"]?.version) process.exit(1)' </dev/null >/dev/null 2>&1 || runtime_failed tsc ;;
+    esac
     case "$requested" in
       *,python,*|*,openblas,*)
         /usr/bin/python3 -I -B -c 'import sys; assert sys.dont_write_bytecode' >/dev/null 2>&1 || runtime_failed python ;;
@@ -82,8 +91,10 @@ runtime_ready() {
     esac
     case "$requested" in
       *,npm,*)
-        [ -d "${ROADMAP_NPM_FIXTURE:-/nonexistent}/content-v2" ] &&
-        [ -d "${ROADMAP_NPM_FIXTURE:-/nonexistent}/index-v5" ] &&
+        { [ "${ROADMAP_EMPTY_NPM_CACHE:-}" = 1 ] || {
+            [ -d "${ROADMAP_NPM_FIXTURE:-/nonexistent}/content-v2" ] &&
+            [ -d "${ROADMAP_NPM_FIXTURE:-/nonexistent}/index-v5" ]
+        }; } &&
         runtime_node_versions >/dev/null 2>&1 || runtime_failed npm ;;
     esac
 }
@@ -106,12 +117,17 @@ runtime_cache() {
 const codeRuntimeClient = "#!/bin/sh\nset -eu\n" + testRuntimePrelude + `
 case "${1:-}" in
     --requires=*) requested=${1#--requires=}; shift ;;
-    *) echo 'Usage: test-runtime --requires=python,blender,openblas,chromium,npm,go,postgresql [command ...]' >&2; exit 125 ;;
+    *) echo 'Usage: test-runtime --requires=node,npm,tsc,go,python,postgresql,chromium,blender,openblas [command ...]' >&2; exit 125 ;;
 esac
+case "$requested" in ""|*,) runtime_failed requirements ;; esac
+seen=,
 remaining=$requested
 while [ -n "$remaining" ]; do
-    case "${remaining%%,*}" in
-        python|blender|openblas|chromium|npm|go|postgresql) ;;
+    name=${remaining%%,*}
+    case "$seen" in *,"$name",*) runtime_failed requirements ;; esac
+    seen=$seen$name,
+    case "$name" in
+        node|npm|tsc|go|python|postgresql|chromium|blender|openblas) ;;
         *) runtime_failed requirements ;;
     esac
     case "$remaining" in

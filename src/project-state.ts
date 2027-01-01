@@ -35,10 +35,11 @@ function preview(text: string | null, limit: number) {
 
 function checkpointSummary(revision: Checkpoint) {
   const {
-    editable, metadata_editable, goal, initial_situation, scope, out_of_scope, expected_result,
+    editable, metadata_editable, requirement, test_instruction, goal, initial_situation, scope, out_of_scope, expected_result,
     acceptance_criteria, practical_test, review_instructions, revision_reason, discard_reason, ...identity
   } = revision;
-  const definition = { goal, initial_situation, scope, out_of_scope, expected_result, acceptance_criteria, practical_test, review_instructions };
+  const definition = { requirement, test_instruction, goal, initial_situation, scope, out_of_scope, expected_result,
+    acceptance_criteria, practical_test, review_instructions };
   return {
     ...identity,
     revision_reason: preview(revision_reason, limits.definition_characters_per_field),
@@ -109,12 +110,25 @@ export function getProjectState(projectId: string) {
 
     const version = await latestProductVersion(client, projectId);
     const roadmap = await readRoadmap(client, projectId);
-    const checkpoint = await readActiveCheckpoint(client, projectId);
+    // A milestone can put several checkpoints in progress simultaneously.
+    // Its Git proof belongs to the run, regardless of checkpoint order.
+    const {rows:[run]} = await client.query(`SELECT r.id,r.milestone_id,r.version_id AS project_version_id,r.stage,
+        r.paused,r.stopped,r.auto,r.candidate,r.detail,r.operation_id,
+        g.status='succeeded' AND EXISTS (
+          SELECT FROM public.workspaces w JOIN public.agents a ON a.id=w.agent_id AND a.enabled
+          WHERE w.project_id=g.project_id AND w.id=g.workspace_id AND w.primary_workspace AND w.agent_id=g.agent_id
+            AND w.working_directory=g.workspace_directory AND w.repository_path=g.repository_path AND w.main_branch=g.main_branch
+        ) AS workspace_matches_release_proof
+      FROM public.milestone_runs r JOIN public.git_operations g ON g.id=r.operation_id AND g.project_id=r.project_id
+      WHERE r.project_id=$1 AND r.stage<>'accepted'`,[projectId]);
+    if (run) run.recorded_git = await readGitOperation(client, null, run.operation_id);
+    const checkpoint = run?.recorded_git?.milestone_run_id
+      ? { active: null, revision: null, ambiguous: false } : await readActiveCheckpoint(client, projectId);
     const revision = checkpoint.revision;
     const pendingGit = await readPendingGitOperation(client, projectId);
     const pendingRelease = await readPendingRelease(client, projectId);
     const git = revision ? await readGitOperation(client, revision.revision_id) : null;
-    const acceptances = await readRelevantAcceptances(client, projectId, revision?.revision_id ?? null, limits.acceptances + 1);
+    const acceptances = await readRelevantAcceptances(client, projectId, revision?.revision_id ?? null, limits.acceptances + 1, run?.operation_id);
     const contexts = await readContextPreviews(client, projectId, limits.contexts + 1, limits.context_characters);
     const workspaces = page(await readWorkspaces(client, projectId, limits.workspaces + 1), limits.workspaces);
     const agents = await readAgents(client, workspaces.items.map(workspace => workspace.agent_id), observed_at);
@@ -175,21 +189,26 @@ export function getProjectState(projectId: string) {
             ...job,
             result_reference: {
               tool: job.result_preview == null ? 'get_job_output' : 'get_job_result',
-              arguments: { project_id: projectId, revision_id: job.revision_id, job_id: job.id },
+              arguments: { project_id: projectId, job_id: job.id, ...(job.milestone_run_id
+                ? { milestone_run_id: job.milestone_run_id } : { revision_id: job.revision_id }) },
             },
           })),
         },
       },
       pending_git_operation: pendingGit,
       relevant_acceptances: page(acceptances, limits.acceptances),
-      next_step: nextStep(project, checkpoint, pendingGit, pendingRelease, acceptances, pendingDevelopment,
+      development: run ?? null,
+      next_step: run && !project.readonly && !project.archived
+        ? {blocker:run.stopped?'stopped':run.paused?'paused':pendingDevelopment?'development_job_pending':null,
+          step:'Check get_development_run for the milestone ('+run.stage+'). Actions and personal decisions are in Development.'}
+        : nextStep(project, checkpoint, pendingGit, pendingRelease, acceptances, pendingDevelopment,
         Boolean(proof), recentAgentHeartbeat, counts.concept),
       detail_tools: {
         roadmap: 'list_roadmap', versions: 'list_product_versions', definition: 'get_checkpoint',
         revisions: 'list_revision_history', contexts: 'list_contexts', context: 'get_context',
         workspaces: 'list_workspaces', agents: 'list_agents', jobs: 'list_jobs',
         job: 'get_job', result: 'get_job_result', output: 'get_job_output',
-        git_and_acceptance: 'operator_ui',
+        development:'get_development_run', git_and_acceptance: 'operator_ui',
       },
     };
   });

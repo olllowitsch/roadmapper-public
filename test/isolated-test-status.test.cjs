@@ -155,6 +155,7 @@ test('parent timing covers test failure and active test blocks parent completion
   const makeClient = testStatus => ({
     writes: [],
     async query(sql, params) {
+      if (sql === 'SELECT pg_advisory_xact_lock_shared(118986014, 47)') return { rowCount: 1 };
       if (sql.includes('schema_migrations')) return { rows: params ? [{}] : [], rowCount: params ? 1 : 0 };
       if (sql.includes('FOR UPDATE')) return { rows: [job] };
       if (sql.startsWith('SELECT status, finished_at IS NOT NULL AS finished')) {
@@ -235,28 +236,25 @@ test('both dispatch directions apply same-agent path exclusions without filterin
   const agent = '00000000-0000-0000-0000-000000000001';
   const tree = '/workspace/roadmapper-revision';
   const development = {
-    job_type: 'CODE', definition_snapshot: { code_base: 'a'.repeat(40), code_revision: 'revision' },
-    id: 'development', project_id: 'p1', checkpoint_revision_id: 'revision', workspace_id: 'workspace',
+    job_type: 'CODE', definition_snapshot: { code_base: 'a'.repeat(40), code_revision: 'revision',milestone_plan:{id:'run'} },
+    executor: 'codex', id: 'development', project_id: 'p1', checkpoint_revision_id: 'revision', workspace_id: 'workspace',
     git_operation_id: 'proof', working_directory: tree, codex_profile: 'restricted',
   };
   const helper = { id: 'helper', executor: 'codex', project_id: 'p2' };
   const makeClient = ({ activeDevelopment = false, activeHelper, pendingHelper, pendingDevelopment, profile = 'restricted', onUnsupported }) => ({
     async query(sql, params) {
+      if (sql === 'SELECT pg_advisory_xact_lock_shared(118986014, 47)') return { rowCount: 1 };
       if (sql.includes('schema_migrations')) return { rows: [], rowCount: sql.includes('version = 16') ? 1 : 0 };
       const conflicts = locator => locator && (locator.executor === 'shell' ||
         locator.working_directory === tree || tree.startsWith(locator.working_directory + '/') ||
         locator.working_directory.startsWith(tree + '/'));
-      if (sql.includes('JOIN public.git_operations g') && sql.includes('FOR UPDATE OF p, j') && !sql.includes('WITH candidate')) {
+      if (sql.includes('JOIN public.git_operations g') && sql.includes('FOR UPDATE OF p,j') && !sql.includes('WITH candidate')) {
         assert.match(sql, /helper.assigned_agent_id = j.assigned_agent_id/);
         assert.match(sql, /restart_helper_conflicts\(helper.executor, helper.working_directory, j.working_directory, j.working_directory\)/);
-        return { rows: pendingDevelopment && !conflicts(activeHelper) ? [{ ...development, codex_profile: profile }] : [] };
+        return { rows: pendingDevelopment && !conflicts(activeHelper) ? [{ ...development, job_id:development.id, codex_profile: profile }] : [] };
       }
-      if (sql.includes('j.definition_snapshot AS snapshot')) return { rows: [{
-        job_type: 'CODE', snapshot: development.definition_snapshot, revision_id: 'revision', base_commit: 'a'.repeat(40),
-      }] };
-      if (sql.includes('FROM public.checkpoint_revisions r')) return { rows: [{
-        base_commit: 'a'.repeat(40), id: 'proof', revision_id: 'revision', worktree: tree, agent_id: agent,
-      }] };
+      if (sql.includes('SELECT executor, assigned_agent_id AS agent_id')) return { rows: [] };
+      if (sql.includes('UPDATE public.jobs SET execution_id=coalesce')) return { rows:[{...development,codex_profile:profile}] };
       if (sql.includes('WITH candidate')) {
         assert.match(sql, /development.assigned_agent_id = j.assigned_agent_id/);
         assert.match(sql, /development.status IN \('queued', 'running'\)/);
@@ -264,18 +262,19 @@ test('both dispatch directions apply same-agent path exclusions without filterin
         assert.equal(params[0], agent);
         return { rows: pendingHelper && !(activeDevelopment && conflicts(pendingHelper)) ? [pendingHelper] : [] };
       }
-      if (sql.includes('failure = $2')) {
-        assert.deepEqual(params, [development.id, 'codex_profile_unsupported', '']);
-        onUnsupported();
-        return { rows: [] };
-      }
-      assert.match(sql, /UPDATE public.jobs j SET execution_id/);
-      assert.match(sql, /helper.assigned_agent_id = j.assigned_agent_id/);
-      return { rows: [{ ...development, codex_profile: profile }] };
+      assert.fail('Unexpected SQL: '+sql);
     },
   });
-  const dispatch = (options, acceptDevelopment = false) =>
-    reserveJob(makeClient(options), agent, true, true, true, true, true, false, acceptDevelopment, false, false, true);
+  const dispatch = async options => {
+    const gate = { supported: true };
+    const call = () => reserveJob(makeClient(options),agent,true,true,true,false,undefined,false,gate,true);
+    const first = await call();
+    if (!gate.request) return first;
+    const { binding, executor, job_type, codex_profile: profile } = gate.request;
+    gate.sample = { binding, executor, job_type, profile, code: 'no_profile', age_ms: 0 };
+    delete gate.request;
+    return call();
+  };
   for (const working_directory of [tree, '/workspace', tree + '/src', '/different']) {
     const activeHelper = { ...helper, working_directory, executor: working_directory === '/different' ? 'shell' : 'codex' };
     assert.equal(await dispatch({ activeHelper, pendingDevelopment: true }), undefined);
@@ -284,10 +283,13 @@ test('both dispatch directions apply same-agent path exclusions without filterin
   const independent = { ...helper, working_directory: tree + '-sibling' };
   assert.equal((await dispatch({ activeHelper: independent, pendingDevelopment: true })).id, development.id);
   assert.equal((await dispatch({ activeDevelopment: true, pendingHelper: independent })).id, helper.id);
-  let unsupported = 0;
-  const options = { pendingDevelopment: true, profile: 'development', onUnsupported: () => { unsupported++; } };
-  assert.equal(await dispatch(options), undefined);
-  assert.equal(unsupported, 1);
-  assert.equal((await dispatch(options, true)).codex_profile, 'development');
-  assert.equal(unsupported, 1);
+  // Profile support now comes from the advertised executor matrix.
+  const { matchingCapability }=require('../dist/executors.js');
+  const matrix=[{executor:'codex',provider:null,roles:['CODE'],profiles:['restricted'],features:['live','fresh','cancel']}];
+  const needs={job_type:'CODE',profile:'development'};
+  const route={executor:'codex',provider:null};
+  assert.equal(matchingCapability(matrix,route,needs),undefined);
+  matrix[0].profiles.push('development');
+  assert.ok(matchingCapability(matrix,route,needs));
+  assert.equal((await dispatch({pendingDevelopment:true,profile:'development'})).codex_profile,'development');
 });

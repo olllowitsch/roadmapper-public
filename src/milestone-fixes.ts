@@ -4,6 +4,12 @@ import { maxRoadmapNumber } from './roadmap-number.js';
 
 export { fixesVersionSql } from './roadmap-version.js';
 
+// A blocked receipt stays historical even while its successor is still queued.
+export const currentAggregateSql = `NOT EXISTS (SELECT FROM public.jobs successor
+  WHERE successor.definition_snapshot ? 'milestone_review_order'
+    AND successor.definition_snapshot->'milestone_review_order'->>'run'=j.definition_snapshot->'milestone_review_order'->>'run'
+    AND successor.definition_snapshot->>'milestone_retry_of'=j.id::text)`;
+
 type Evidence = {
   source: 'checkpoint' | 'milestone';
   reference: Record<string, unknown>;
@@ -33,7 +39,7 @@ export async function collectMilestoneFixes(client: Client, run: string, milesto
      JOIN public.jobs j ON j.project_id=p.id AND j.id=$3 AND j.job_type='REVIEW' AND NOT j.imported_history
      LEFT JOIN public.checkpoints fixes ON fixes.milestone_id=m.id AND fixes.fixes_product_version_id=pv.id
      WHERE r.id=$1 AND r.scope @> '{"milestone_mode":true}'
-       AND coalesce(m.review_policy,p.review_policy)='milestone' AND NOT p.readonly AND NOT p.archived AND pv.released_at IS NULL
+       AND (coalesce(m.review_policy,p.review_policy)='milestone' OR r.scope->'workflow'->>'milestone'=m.id::text) AND NOT p.readonly AND NOT p.archived AND pv.released_at IS NULL
        AND CASE WHEN $4='milestone' THEN j.definition_snapshot->'milestone_review_order'->>'run'=r.id::text
        ELSE EXISTS (SELECT 1 FROM public.development_run_operations o
          JOIN public.checkpoint_revisions rev ON rev.id=j.checkpoint_revision_id
@@ -98,10 +104,13 @@ export async function readMilestoneFixes(client: Client, checkpoint: string, mil
          AND run.scope->'milestone_review_order'->'order'->>'milestone'=$1::uuid::text
          AND run.scope @> '{"milestone_mode":true}'
          AND run.batch_state IN ('review','integration') AND run.state IN ('paused','stopped')
-         AND NOT (j.definition_snapshot ? 'milestone_repeat')
+         AND NOT (j.definition_snapshot ? 'milestone_repeat') AND ${currentAggregateSql}
          AND j.job_type='REVIEW' AND j.status='completed' AND j.cancel_requested_at IS NULL AND NOT j.imported_history
          AND result.value->>'status' IN ('verified','failed')
-         AND jsonb_path_query_array(run.scope->'milestone_review_order'->'order'->'checkpoints', '$[*].revision')=current_order.revisions
+         AND jsonb_path_query_array(run.scope->'milestone_review_order'->'order'->'checkpoints', '$[*].revision')=CASE WHEN run.scope ? 'workflow' THEN
+           (SELECT jsonb_agg(revision ORDER BY number) FROM regular WHERE id::text IN
+             (SELECT item->>'checkpoint' FROM jsonb_array_elements(run.scope->'targets') item))
+           ELSE current_order.revisions END
        ORDER BY run.created_at DESC, run.id DESC LIMIT 1
      ) AS review, (
        SELECT event.value->'fixes' FROM public.development_runs run

@@ -19,7 +19,7 @@
 
 export type RouteCapability = {
   executor: string; provider: string | null; roles: readonly string[];
-  status?: string; ollama?: { status: string };
+  validate_version?: number; status?: string; ollama?: { status: string };
 };
 
 export type QueuedJob = {
@@ -57,6 +57,8 @@ export function dispatchWait(job: QueuedJob, agent: AgentView): string | null {
   const cap = agent.matrix.find(c => c.executor === job.executor && c.provider === job.provider);
   const state = routeState(cap);
   if (cap && !state && !cap.roles.includes(job.job_type)) return dispatchLoss(job, label(job) + ' no longer offers ' + job.job_type, retained);
+  if (cap && !state && job.job_type === 'VALIDATE' && cap.validate_version !== 1)
+    return dispatchLoss(job, label(job) + ' lacks VALIDATE executor contract v1', retained);
   if (!state) return null;
   return dispatchLoss(job, 'Route ' + label(job) + ' · ' + state, retained);
 }

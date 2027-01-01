@@ -85,6 +85,9 @@ trap 'status=$?; if [ "$status" -ne 0 ]; then printf "Sandbox probe failed at %s
 grep -Eq '^NoNewPrivs:[[:blank:]]+1$' /proc/self/status
 grep -Eq '^CapEff:[[:blank:]]+0+$' /proc/self/status
 grep -Eq '^NSpid:[[:blank:]]+[0-9]+$' /proc/self/status
+stage=workspace
+test -r .
+test -x .
 stage=canary
 [ ! -r "$2" ]
 shift 2
@@ -95,6 +98,10 @@ done
 `
 
 func checkDevelopmentSandbox(binary, directory string, env, policy []string, diagnostics io.Writer, marker, comparisonHash string, inaccessible ...string) (string, *os.ProcessState) {
+	return checkSandboxAccess(binary, directory, env, policy, diagnostics, marker, comparisonHash, "", "", inaccessible...)
+}
+
+func checkSandboxAccess(binary, directory string, env, policy []string, diagnostics io.Writer, marker, comparisonHash, scratch, checkpointProbe string, inaccessible ...string) (string, *os.ProcessState) {
 	pid, err := os.Readlink("/proc/self/ns/pid")
 	if err != nil {
 		return "cli_sandbox_pid_unavailable", nil
@@ -106,10 +113,20 @@ func checkDevelopmentSandbox(binary, directory string, env, policy []string, dia
 		}
 	}
 	probe := developmentIsolationProbe
+	if scratch != "" {
+		probe = strings.Replace(probe, "shift 2", `stage=request-channel
+test -w "$3"
+file=$(mktemp "$3/.check.XXXXXXXX")
+rm -- "$file"
+shift 3`, 1)
+		inaccessible = append([]string{scratch}, inaccessible...)
+	}
 	if comparisonHash != "" {
 		// Reject a policy that merely hides writes behind file mode bits.
 		probe += `
 stage=export-root
+` + checkpointProbe + `
+test ! -w .
 test ! -w ..
 stage=base-export
 test -d ../base
@@ -163,4 +180,41 @@ if chmod u+w ../comparison.json 2>/dev/null; then exit 1; fi
 	default:
 		return "cli_sandbox_incomplete", cmd.ProcessState
 	}
+}
+
+// Both model sandboxes mount the whole verified export root read-only.
+// Probe each expected sibling inside that namespace, including the mount
+// flags so permission bits alone cannot pass the test.
+func (r *reviewCopy) checkpointMountProbe() string {
+	if r == nil || len(r.checkpoints) == 0 {
+		return ""
+	}
+	var paths strings.Builder
+	for i := range len(r.checkpoints) {
+		paths.WriteString(" ../" + checkpointRole(i))
+	}
+	return `
+for tree in` + paths.String() + `; do
+ test -d "$tree" && test -r "$tree" && test -x "$tree" || exit 1
+ test ! -L "$tree"
+ test ! -w "$tree"
+ test ! -e "$tree/.git"
+ exec 3< "$tree"
+ # The offline shell has no /etc/alternatives/awk.
+ mount_id=
+ while read -r field value rest; do
+   if [ "$field" = mnt_id: ]; then mount_id=$value; break; fi
+ done < /proc/self/fdinfo/3
+ test -n "$mount_id"
+ readonly_mount=no
+ while read -r id parent device root point options rest; do
+   if [ "$id" = "$mount_id" ]; then
+     case ",$options," in *,ro,*) readonly_mount=yes ;; esac
+     break
+   fi
+ done < /proc/self/mountinfo
+ test "$readonly_mount" = yes
+ exec 3<&-
+done
+`
 }

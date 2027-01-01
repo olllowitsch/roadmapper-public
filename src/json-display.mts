@@ -40,15 +40,22 @@ export function jsonDisplay(view: HTMLElement, toolbar: HTMLElement) {
   toolbar.append(copy);
   let original: string | undefined;
   let suffix = '';
+  let presentationKey: string | undefined;
   copy.addEventListener('click', async () => {
     if (original === undefined) return;
     try { await navigator.clipboard.writeText(original); }
     catch { window.alert('Cannot copy the original text. Check clipboard permissions.'); }
   });
-  return (value: string, notice = '') => {
-    if (original === value && suffix === notice && view.hasChildNodes()) return;
+  return (value: string, notice = '', presentation?: { key: string; render: () => HTMLElement }) => {
+    if (original === value && suffix === notice && presentationKey === presentation?.key && view.hasChildNodes()) return;
     original = value;
     suffix = notice;
+    presentationKey = presentation?.key;
+    if (presentation) {
+      copy.hidden = false;
+      view.replaceChildren(presentation.render(), notice);
+      return;
+    }
     const formatted = formatJson(value);
     copy.hidden = formatted === value && !notice;
     if (typeof formatted !== 'string') view.replaceChildren(formatted, notice);

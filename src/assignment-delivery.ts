@@ -68,9 +68,9 @@ export function milestoneAssignment(order: { instructions: string }, hash: strin
 // Fields of definition_snapshot sent next to a coherent assignment. The
 // assignment already contains the full definition and context. These carry
 // the dispatch-time candidate, runtime bindings and output format only.
-const dispatchKeys = ['package_execution', 'review_environment', 'review_base', 'code_base', 'code_revision',
+const dispatchKeys = ['package_execution', 'code_tests', 'review_tests', 'review_environment', 'review_base', 'code_base', 'code_revision',
   'source_review', 'expected_candidate', 'review_snapshot', 'review_format', 'assignment_sha256',
-  'milestone_review_candidate', 'untrusted_checkpoint_review_findings', 'milestone_repeat'] as const;
+  'milestone_review_candidate', 'acceptance_exports', 'untrusted_checkpoint_review_findings', 'milestone_repeat'] as const;
 
 export function dispatchDefinition(definition: Record<string, unknown>) {
   const dispatch: Record<string, unknown> = Object.fromEntries(dispatchKeys.map(key => [key, definition[key]]));

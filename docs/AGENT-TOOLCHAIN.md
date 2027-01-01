@@ -1,6 +1,6 @@
 # Versionierte Toolchain für den externen Agent
 
-Das externe Playbook [agent.yml](../ansible/agent.yml) akzeptiert
+Das externe Playbook `ansible/agent.yml` akzeptiert
 `agent_toolchain_lock` als absoluten Pfad zu einem root-eigenen JSON-Lock.
 Der Lock gilt für Ubuntu 24.04 oder 26.04 auf amd64. Kompatible Werkzeuge
 werden über den Dienst-PATH wiederverwendet.
@@ -38,8 +38,18 @@ Wartungsfenster voraus. Bei einem bereits aktiven Agenten die Arbeit
 abschließen und den Dienst vor einer Toolchain-Änderung kontrolliert
 anhalten. `--tags toolchain` führt nur die Hostvorbereitung aus und benötigt
 `agent_archive`, `agent_version` und `agent_sha256` aus dem gleichen
-Playbook-Stand. Bei einem Upgrade eine höhere Agent-Version verwenden
-und denselben Ansible-Aufruf nach der Aktivierung wiederholen.
+Playbook-Stand.
+
+Beim Launcher in der separaten Agent-JSON-Datei für die Wartung einer
+installierten externen 4.0.0 `agent_action` auf `toolchain` setzen.
+Zusätzlich nur `agent_id`, den absoluten Pfad `agent_toolchain_lock` und
+`agent_maintenance_confirmed` mit Wert `true` übergeben. Im bestätigten
+Wartungsfenster die neue Auswahl mit `rm_release agent --agent /root/agent.json`
+prüfen. Für eine Änderung den Agenten nach Abschluss aller Aufträge
+kontrolliert stoppen und den Aufruf mit `--apply` ausführen. Archiv,
+Version, UUID und installiertes Agent-Binary müssen übereinstimmen.
+Anschließend den neuen bestätigten Pull derselben UUID prüfen.
+
 Die Sandbox-Probe läuft ohne Modellturn. Die Codex-Anmeldung im
 Dienstkonto erfolgt persönlich.
 
@@ -57,7 +67,7 @@ Node-Test ohne Pakete `review-test candidate` im autorisierten Testprojekt
 verwenden. Offline-Pakettests mit `--requires=npm` setzen den bestehenden
 Offline-npm-Cache voraus.
 
-## Lokaler Agent eines installierten V3.0-Controllers
+## Lokaler Agent eines installierten V4.0.0-Controllers
 
 Der normale Controller-Installer bleibt für Shell-Aufträge vollständig
 nutzbar. Die Modell-Toolchain lässt sich nach der Installation aus dem
@@ -71,14 +81,11 @@ Playbook. Node, npm, Codex und der Laufzeitvertrag sind hostweit. Im
 isolierten Modus muss der externe Agent vor Änderungen an dieser Auswahl
 separat kontrolliert angehalten sein.
 
-Vorab die äußeren SHA-256-Werte beider Installationsarchive gegen die
-freigegebenen Werte prüfen und in root-kontrollierten Verzeichnissen
-entpacken. Der Launcher-Befehl `bootstrap` prüft und entpackt das neue
-Paket ebenfalls. Den Hash für `--installed-payload-sha256` aus
-`SHA256SUMS` des **ursprünglich installierten** Pakets übernehmen. Bei
-einer Neuinstallation aus dem korrigierten Paket ist das dessen eigener
-Payload-Hash. Die Routine gleicht den Hash mit der Installationsreservierung
-und das Agent-Binary mit dem ursprünglichen Payload ab.
+Das bei der Neuinstallation verwendete Archiv mit dem geprüften Launcher
+über `rm_release bootstrap` erneut prüfen und entpacken. Den Hash für
+`--installed-payload-sha256` aus der Zeile für `./payload.tar.gz` in
+`SHA256SUMS` dieses Archivs übernehmen. Die Routine gleicht den Hash mit
+der Installationsreservierung und das Agent-Binary mit dem Payload ab.
 
 Auftragsquellen für das Wartungsfenster aussetzen, offene Arbeit regulär
 abschließen und den lokalen Dienst aktiv lassen. Root-lokal ausführen
@@ -86,9 +93,9 @@ und die drei Beispielwerte durch die geprüften Pfade und den Hash
 ersetzen.
 
 ```bash
-bundle=/root/verified/roadmapper-install-3.0.0-linux-amd64
-installed_payload=/root/original/roadmapper-install-3.0.0-linux-amd64/payload.tar.gz
-installed_sha=SHA256_AUS_DEM_URSPRUENGLICHEN_PAKET
+bundle=/root/verified/roadmapper-install-4.0.0-linux-amd64
+installed_payload="$bundle/payload.tar.gz"
+installed_sha=SHA256_FUER_PAYLOAD_TAR_GZ
 lock=/root/verified/toolchain/toolchain.json
 
 sudo /usr/bin/python3 -I -B "$bundle/ansible/local-agent-toolchain.py" \

@@ -1,30 +1,27 @@
 import { saveProviderPolicy } from './provider-policy.js';
-import { changeFixesConsolidation } from './fixes-consolidation.js';
 import { decideRoadmapPlanning, listRoadmapPlanning, openRoadmapPlanning, startRoadmapPlanning } from './roadmap-planner.js';
 import { readMilestoneFindings } from './milestone-review.js';
-import { changeReviewPolicy } from './milestone-review-policy.js';
-import { changeDevelopmentRun, developmentRunStatus } from './development-runs.js';
-import { backlogHistory, listBacklog, saveBacklog, transferBacklog } from './backlog.js';
+import { milestoneDevelopment } from './development-runs.js';
+import { addValidationSuggestion, backlogHistory, listBacklog, saveBacklog, transferBacklog } from './backlog.js';
 import { readDashboard } from './dashboard.js';
 import { checkRoadmapMove, moveRoadmap } from './roadmap-move.js';
 import { handleNativeImport } from './project-import.js';
 import { beginProjectExport, getProjectExport } from './project-export.js';
 import { changeBudget, usageReport } from './usage.js';
-import { getPreferences, savePreferences } from './ai-profiles.js';
+import { getPreferences, profileState, savePreferences } from './ai-profiles.js';
 import { readReviews } from './review.js';
 import { requestProductRelease } from './product-releases.js';
-import { projectWorkflow, changeCheckpointAcceptance, openCheckpointAcceptance } from './roadmap.js';
+import { projectWorkflow, openCheckpointAcceptance } from './roadmap.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { validateId, changeProject, createProject, listProjects, ProjectError } from './projects.js';
+import { validateId, changeProject, createProject, listProjects, setTestEnvironment, ProjectError } from './projects.js';
 import { listContexts, openContext, saveContext } from './project-contexts.js';
 import {
-  createCheckpointVersion, createProductVersion, listProductVersions, listRevisionHistory, listRoadmap, suggestRoadmapNumber,
-  previewDevelopmentRequest, saveCheckpointPlan, checkpointPlanProposal, beginCheckpointDevelopment, discardCheckpointRevision, setAsideCheckpoint, reactivateCheckpoint, resumeCheckpointRevision,
+  createCheckpointVersion, createProductVersion, listProductVersions, listRevisionHistory, listRoadmap, roadmapJobIndex, suggestRoadmapNumber,
   openCheckpoint, openCheckpointGit, openMilestone, saveCheckpoint, saveMilestone,
 } from './roadmap.js';
 
-import { enqueueJob, previewJob, getJobs, requestJobCancellation } from './jobs.js';
+import { enqueueJob, previewJob, getJobs, getJobOutput, getJobResult, requestJobCancellation } from './jobs.js';
 import { jobEvents } from './job-events.js';
 import { agentDigest, changeAgent, createAgent, listAgents } from './agents.js';
 import { listWorkspaces, removeWorkspace, saveWorkspace } from './workspaces.js';
@@ -36,7 +33,8 @@ import { AgentProvisioningError, reportAgentProvisioningFailure } from './agent-
 
 const bodyLimits = { 'Native project package': 130 * 1024 * 1024, 'Project import targets': 128 * 1024, Backlog: 512 * 1024, Settings: 1024, Project: 4 * 1024, Workspace: 16 * 1024, Agent: 4 * 1024, 'Agent registration': 4 * 1024, 'Agent result': 1024 * 1024, Job: 64 * 1024, 'Job order': jobRequestBytes, Context: 2 * 1024 * 1024, Roadmap: 2 * 1024 * 1024,
   // M10.60: bounded milestone routes. config/roadmapper.nginx.conf uses the same values.
-  'Checkpoint plan': planRequestBytes, Fixes: fixesRequestBytes, 'Development run': jobRequestBytes };
+  'Checkpoint plan': planRequestBytes, Fixes: fixesRequestBytes, 'Development run': jobRequestBytes,
+  'Operator input': 64 * 1024 };
 export const httpBodyLimits: Readonly<Record<keyof typeof bodyLimits, number>> = bodyLimits;
 
 export function json(response: ServerResponse, status: number, body: unknown): void {
@@ -59,7 +57,7 @@ export async function readFields(
     if (size > bodyLimits[subject]) {
       response.setHeader('Connection', 'close');
       if (reject) reject('request_too_large');
-      else json(response, 413, { error: `${subject} request is too large. The HTTP body limit is ${sizeLabel(bodyLimits[subject])}.` });
+      else json(response, 413, { error: `${subject} request is too large (received at least ${size} bytes). The HTTP body limit is ${sizeLabel(bodyLimits[subject])}.` });
       return;
     }
     chunks.push(chunk);
@@ -167,9 +165,9 @@ export async function handleProjectApi(
       return true;
     }
 
-    const reviews = /^\/api\/projects\/([^/?]+)\/revisions\/([^/?]+)\/reviews(?:\/([^/?]+))?$/.exec(path);
+    const reviews = /^\/api\/projects\/([^/?]+)\/(revisions|milestone-runs)\/([^/?]+)\/reviews(?:\/([^/?]+))?$/.exec(path);
     if (reviews && request.method === 'GET') {
-      json(response, 200, await readReviews(reviews[1], reviews[2], reviews[3]));
+      json(response, 200, await readReviews(reviews[1], reviews[2] === 'revisions' ? reviews[3] : { milestone_run_id: reviews[3] }, reviews[4]));
       return true;
     }
 
@@ -183,22 +181,10 @@ export async function handleProjectApi(
       if (body) json(response, 200, await changeBudget(usage[1], body.fields));
       return true;
     }
-    const reviewPolicy = /^\/api\/projects\/([^/?]+)\/review-policy$/.exec(path);
-    if (reviewPolicy && request.method === 'PUT') {
-      const body = await mutationFields('Roadmap');
-      if (body) json(response, 200, await changeReviewPolicy(reviewPolicy[1], body.fields, sessionId));
-      return true;
-    }
-    const bounded = /^\/api\/projects\/([^/?]+)\/development-run(?:\?([^#]*))?$/.exec(path);
-    if (bounded && request.method === 'GET') {
-      const query = new URLSearchParams(bounded[2]);
-      json(response, 200, await developmentRunStatus(bounded[1], query.get('version') ?? undefined, query.get('run') ?? undefined));
-      return true;
-    }
-    if (bounded && request.method === 'POST' && !bounded[2]) {
-      // A package correction can carry an optional prompt up to the job order limit.
-      const body = await mutationFields('Development run');
-      if (body) json(response, 200, await changeDevelopmentRun(bounded[1], body.fields, sessionId));
+    const environment = /^\/api\/projects\/([^/?]+)\/test-environment$/.exec(path);
+    if (environment && request.method === 'PUT') {
+      const body = await mutationFields();
+      if (body) json(response, 200, await setTestEnvironment(environment[1], body.fields, sessionId));
       return true;
     }
     const workflow = /^\/api\/projects\/([^/?]+)\/auto-workflow$/.exec(path);
@@ -218,6 +204,10 @@ export async function handleProjectApi(
       return true;
     }
     const preferences = /^\/api\/projects\/([^/?]+)\/ai-profiles(?:\/([^/?]+))?$/.exec(path);
+    if (preferences && !preferences[2] && request.method === 'GET') {
+      json(response, 200, await profileState(preferences[1]));
+      return true;
+    }
     if (preferences && preferences[2] && request.method === 'GET') {
       json(response, 200, await getPreferences(preferences[1], preferences[2]));
       return true;
@@ -233,32 +223,55 @@ export async function handleProjectApi(
       if (body) json(response, 200, await previewJob(preview[1], preview[2], body.fields));
       return true;
     }
-    const cancellation = /^\/api\/projects\/([^/?]+)\/revisions\/([^/?]+)\/jobs\/([^/?]+)\/cancel$/.exec(path);
-    if (cancellation && request.method === 'POST') {
-      const [, project, revision, job] = cancellation;
-      json(response, 200, await requestJobCancellation(project, revision, job));
+    const addSuggestion = /^\/api\/projects\/([^/?]+)\/milestone-runs\/([^/?]+)\/jobs\/([^/?]+)\/suggestions\/([^/?]+)\/backlog$/.exec(path);
+    if (addSuggestion && request.method === 'POST') {
+      const [, project, run, job, index] = addSuggestion;
+      const body = await mutationFields();
+      if (!body) return true;
+      if (!body.fields || typeof body.fields !== 'object' || Array.isArray(body.fields) || Object.keys(body.fields).length)
+        throw new ProjectError(400, 'Send an empty JSON object.');
+      json(response, 200, await addValidationSuggestion(project, run, job, index, sessionId));
       return true;
     }
-
-    const jobs = /^\/api\/projects\/([^/?]+)\/revisions\/([^/?]+)\/jobs(?:\/([^/?]+))?$/.exec(path);
+    const jobs = /^\/api\/projects\/([^/?]+)\/(revisions|milestone-runs)\/([^/?]+)\/jobs(?:\/([^/?]+)(?:\/(cancel|output|result))?)?(?:\?(.*))?$/.exec(path);
     if (jobs) {
-      const [, project, revision, job] = jobs;
-      if (request.method === 'GET') {
+      const [, project, collection, id, job, action, search] = jobs;
+      const target = collection === 'revisions' ? id : { milestone_run_id: id };
+      if (search !== undefined && action !== 'output') throw new ProjectError(400, 'Invalid job selection.');
+      if (job && action === 'cancel' && request.method === 'POST') {
+        json(response, 200, await requestJobCancellation(project, target, job));
+        return true;
+      }
+      if (job && action === 'output' && request.method === 'GET') {
+        const params = new URLSearchParams(search);
+        for (const [key, value] of params) {
+          if (!['after_sequence','limit'].includes(key) || params.getAll(key).length !== 1 || !/^\d+$/.test(value))
+            throw new ProjectError(400, 'Invalid output page.');
+        }
+        json(response, 200, await getJobOutput(project, target, job,
+          Number(params.get('after_sequence') ?? 0), Number(params.get('limit') ?? 1)));
+        return true;
+      }
+      if (job && action === 'result' && request.method === 'GET') {
+        json(response, 200, await getJobResult(project, target, job));
+        return true;
+      }
+      if (!action && request.method === 'GET') {
         response.setHeader('Vary', 'Accept');
         if (request.headers.accept === 'text/event-stream') {
           if (request.headers['x-forwarded-proto'] !== 'https') {
             json(response, 403, { error: 'Job events require HTTPS.' });
           } else {
-            await jobEvents(response, project, revision, job, authorized);
+            await jobEvents(response, project, target, job, authorized);
           }
         } else {
-          json(response, 200, await getJobs(project, revision, job));
+          json(response, 200, await getJobs(project, target, job));
         }
         return true;
       }
-      if (!job && request.method === 'POST') {
+      if (!job && typeof target === 'string' && request.method === 'POST') {
         const body = await mutationFields('Job order');
-        if (body) json(response, 201, await enqueueJob(project, revision, body.fields));
+        if (body) json(response, 201, await enqueueJob(project, target, body.fields));
         return true;
       }
       return false;
@@ -364,6 +377,16 @@ export async function handleProjectApi(
       return allowed.map((key) => query.get(key) ?? undefined);
     }
 
+
+    const development = /^\/api\/projects\/([^/?]+)\/milestones\/([^/?]+)\/development$/.exec(pathname);
+    if (development && (request.method==='GET' || request.method==='POST')) {
+      const [version] = view('version');
+      if (!version) throw new ProjectError(400,'Select a product version.');
+      const body = request.method==='POST' ? await mutationFields('Development run') : undefined;
+      if (body || request.method==='GET') json(response,200,await milestoneDevelopment(
+        development[1],development[2],version,body?.fields,sessionId));
+      return true;
+    }
     const findings = /^\/api\/projects\/([^/?]+)\/milestones\/([^/?]+)\/review-findings$/.exec(pathname);
     if (findings && request.method === 'GET') {
       json(response, 200, await readMilestoneFindings(findings[1], findings[2], ...view('version')));
@@ -396,8 +419,7 @@ export async function handleProjectApi(
         throw new ProjectError(400, 'Invalid roadmap include.');
       }
       const branches = await listRoadmap(tree[1], version, Boolean(tree[2]) || include === 'code-jobs', mode === 'changes');
-      json(response, 200, tree[2] ? Object.fromEntries(branches.flatMap(branch =>
-        branch.checkpoints.map(checkpoint => [checkpoint.id, checkpoint.code_jobs]))) : branches);
+      json(response, 200, tree[2] ? roadmapJobIndex(branches) : branches);
       return true;
     }
 
@@ -420,7 +442,7 @@ export async function handleProjectApi(
         return true;
       }
     }
-    const roadmap = /^\/api\/projects\/([^/?]+)\/milestones(?:\/([^/?]+)(\/checkpoints(?:\/([^/?]+)(?:\/(history|versions|git|plan|plan-proposal|fixes|development-preview|discard|set-aside|reactivate|resume|acceptance|prepare-acceptance|accept-criterion|accept|retry-acceptance))?)?)?)?$/.exec(pathname);
+    const roadmap = /^\/api\/projects\/([^/?]+)\/milestones(?:\/([^/?]+)(\/checkpoints(?:\/([^/?]+)(?:\/(history|versions|git|acceptance))?)?)?)?$/.exec(pathname);
     if (roadmap) {
       const [, projectId, milestoneId, checkpoints, checkpointId, action] = roadmap;
       const itemId = checkpoints ? checkpointId : milestoneId;
@@ -428,59 +450,8 @@ export async function handleProjectApi(
         json(response, 200, await openCheckpointAcceptance(projectId, milestoneId, checkpointId, ...view('version', 'revision')));
         return true;
       }
-      if ((action === 'accept-criterion' || action === 'prepare-acceptance' || action === 'accept' || action === 'retry-acceptance') &&
-          request.method === 'POST' && queryStart < 0) {
-        const body = await mutationFields('Roadmap');
-        if (body) json(response, 202, await changeCheckpointAcceptance(projectId, milestoneId, checkpointId, body.fields, action, sessionId));
-        return true;
-      }
-      if (action === 'fixes' && request.method === 'POST' && queryStart < 0) {
-        const body = await mutationFields('Fixes');
-        if (body) json(response, 200, await changeFixesConsolidation(projectId, milestoneId, checkpointId, body.fields, sessionId!));
-        return true;
-      }
-      if (action === 'plan' && request.method === 'PUT' && queryStart < 0) {
-        const body = await mutationFields('Checkpoint plan');
-        if (body) json(response, 200, await saveCheckpointPlan(projectId, milestoneId, checkpointId, body.fields));
-        return true;
-      }
-      if (action === 'plan-proposal' && request.method === 'POST' && queryStart < 0) {
-        const body = await mutationFields('Roadmap');
-        if (body) {
-          const result = await checkpointPlanProposal(projectId, milestoneId, checkpointId, body.fields);
-          json(response, result.proposal ? 202 : 200, result);
-        }
-        return true;
-      }
-      if (action === 'development-preview' && request.method === 'POST' && queryStart < 0) {
-        const body = await mutationFields('Roadmap');
-        if (body) json(response, 200, await previewDevelopmentRequest(projectId, milestoneId, checkpointId, body.fields));
-        return true;
-      }
       if (action === 'git' && request.method === 'GET') {
         json(response, 200, await openCheckpointGit(projectId, milestoneId, checkpointId, ...view('version', 'revision')));
-        return true;
-      }
-      if (action === 'git' && request.method === 'POST' && queryStart < 0) {
-        const body = await mutationFields('Roadmap');
-        if (body) json(response, 202, await beginCheckpointDevelopment(projectId, milestoneId, checkpointId, body.fields));
-        return true;
-      }
-      if (action === 'set-aside' && request.method === 'POST' && queryStart < 0) {
-        const body = await mutationFields('Roadmap');
-        if (body) json(response, 202, await setAsideCheckpoint(projectId, milestoneId, checkpointId, body.fields));
-        return true;
-      }
-      if (action === 'reactivate' && request.method === 'POST' && queryStart < 0) {
-        const body = await mutationFields('Roadmap');
-        if (body) json(response, 201, await reactivateCheckpoint(projectId, milestoneId, checkpointId, body.fields));
-        return true;
-      }
-      if ((action === 'discard' || action === 'resume') && request.method === 'POST' && queryStart < 0) {
-        const body = await mutationFields('Roadmap');
-        if (body) json(response, 202, action === 'discard'
-          ? await discardCheckpointRevision(projectId, milestoneId, checkpointId, body.fields)
-          : await resumeCheckpointRevision(projectId, milestoneId, checkpointId, body.fields, sessionId));
         return true;
       }
       if (action === 'history' && request.method === 'GET') {

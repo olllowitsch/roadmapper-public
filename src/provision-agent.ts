@@ -38,7 +38,9 @@ async function run(): Promise<void> {
       if (!await insertAgent(client, id, identity, digest)) throw new AgentProvisioningError('identity_conflict');
     });
   } else {
-    await changeAgent(id, action === 'rotate' ? await readDigest() : null);
+    const interrupted = await changeAgent(id, action === 'rotate' ? await readDigest() : null);
+    if (interrupted.length) console.log('Controller orders cancelled without verification: ' + interrupted.join(', ') +
+      '. Process termination is unknown. Check the host and preserve private files before reuse or discard.');
   }
   console.log('Agent provisioning updated.');
 }

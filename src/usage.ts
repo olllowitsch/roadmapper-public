@@ -266,11 +266,56 @@ export function measure(report: UsageReading, prior: (UsageReading | null)[], ch
   return job(report, !prior.length, charged);
 }
 
-const joins = `FROM public.jobs j
-  JOIN public.checkpoint_revisions r ON r.id=j.checkpoint_revision_id
-  JOIN public.checkpoint_versions cv ON cv.id=r.checkpoint_version_id
-  JOIN public.checkpoints c ON c.id=cv.checkpoint_id
-  JOIN public.milestones m ON m.id=c.milestone_id AND m.project_id=j.project_id`;
+// One row per job. A milestone run owns its assignments directly, even
+// when an older run still has a historical checkpoint revision.
+function usageJoins(runs: boolean) {
+  return `FROM public.jobs j
+    LEFT JOIN public.checkpoint_revisions r ON r.id=j.checkpoint_revision_id
+    LEFT JOIN public.checkpoint_versions cv ON cv.id=r.checkpoint_version_id
+    LEFT JOIN public.checkpoints c ON c.id=cv.checkpoint_id
+    ${runs ? 'LEFT JOIN public.milestone_runs mr ON mr.id=j.milestone_run_id AND mr.project_id=j.project_id' : ''}
+    JOIN public.milestones m ON m.id=${runs ? 'coalesce(mr.milestone_id,c.milestone_id)' : 'c.milestone_id'} AND m.project_id=j.project_id`;
+}
+
+// Match the provider policy's active or already launched reservations.
+// This is an upper bound and never an inferred charge for measured tokens.
+const reservedApi = `CASE WHEN (j.launch_id IS NOT NULL OR j.status IN ('queued','running'))
+    AND coalesce(j.ai_profile->'routing',j.review_binding->'routing')->>'billing'='api'
+  THEN coalesce(j.ai_profile->'routing',j.review_binding->'routing')->>'api_microusd' END`;
+const durationMs = '(extract(epoch FROM j.finished_at-j.started_at)*1000)::float8';
+
+type RunJob = Pick<Job, 'session_id' | 'job_type' | 'assigned_agent_id' | 'executor' | 'provider' |
+  'duration_ms' | 'reserved_api_microusd'> & {
+  token_usage: Pick<ReturnType<typeof measure>, 'known' | 'complete'> | null;
+};
+
+function runTotals(jobs: RunJob[]) {
+  let known: number | string | null = null;
+  let reserved: number | string | null = null;
+  let duration: number | null = null;
+  const sessions = new Map<string, {session_id:string; job_type:string; agent:string; executor:string; provider:string|null}>();
+  for (const job of jobs) {
+    if (job.token_usage?.known != null) known = add(known ?? 0, job.token_usage.known);
+    if (job.reserved_api_microusd != null) reserved = add(reserved ?? 0, job.reserved_api_microusd);
+    if (job.duration_ms !== null) duration = (duration ?? 0) + job.duration_ms;
+    const { session_id, job_type, assigned_agent_id: agent, executor, provider } = job;
+    if (session_id) {
+      const session = { session_id, job_type, agent, executor, provider };
+      sessions.set(JSON.stringify(session), session);
+    }
+  }
+  return { jobs: jobs.length, sessions: [...sessions.values()], known,
+    incomplete: jobs.filter(j => !j.token_usage?.complete).length, reserved_api_microusd: reserved,
+    duration_ms: duration, timed: jobs.filter(j => j.duration_ms !== null).length };
+}
+
+export async function milestoneUsage(client: Client, project: string, run: string) {
+  const { rows } = await client.query<RunJob>(`SELECT j.job_type, j.assigned_agent_id, j.executor,
+      j.ai_profile->>'provider' AS provider, j.session_id, ${durationMs} AS duration_ms, ${reservedApi} AS reserved_api_microusd,
+      jsonb_build_object('known',j.token_usage->'known','complete',j.token_usage->'complete') AS token_usage
+    FROM public.jobs j WHERE j.project_id=$1 AND j.milestone_run_id=$2 ORDER BY j.created_at,j.id`, [project, run]);
+  return runTotals(rows);
+}
 
 // Caller holds the project lock, including for unsuccessful terminal reports.
 export async function recordUsage(client: Client, project: string, agent: string, job: string,
@@ -326,10 +371,10 @@ type BudgetEvent = { at: string } & (
   { event: 'limit'; milestone: string | null; limit: number | null }
 );
 
-async function budgets(client: Client, project: string) {
+async function budgets(client: Client, project: string, runs: boolean) {
   const { rows } = await client.query<Scope>(`WITH amounts AS (
     SELECT m.id, sum((j.token_usage->>'known')::numeric) AS used,
-      bool_or(j.token_usage->>'history_lost'='true') AS lost ${joins}
+      bool_or(j.token_usage->>'history_lost'='true') AS lost ${usageJoins(runs)}
     WHERE j.project_id=$1 AND j.token_usage IS NOT NULL GROUP BY m.id
   ), scopes AS (
     SELECT NULL::uuid AS milestone, NULL::int AS number, token_limit, (SELECT sum(used) FROM amounts) AS used,
@@ -364,14 +409,15 @@ export function changeBudget(project: string, input: unknown) {
 
 type Job = {
   executor: string; provider: string | null;
-  id: string; revision: string; checkpoint: string; milestone: string; session_id: string | null;
-  milestone_number: number; checkpoint_number: number;
+  id: string; revision: string | null; checkpoint: string | null; milestone: string; session_id: string | null;
+  milestone_run_id: string | null; reserved_api_microusd: string | null;
+  milestone_number: number; checkpoint_number: number | null;
   assigned_agent_id: string; job_type: string; status: string; parent_job_id: string | null;
   model: string | null; reasoning_effort: string | null; strategy: string | null;
-  checkpoint_status: string; session_mode: string | null; source_review: string | null;
+  checkpoint_status: string | null; session_mode: string | null; source_review: string | null;
   start_resolution: Parameters<typeof usageIdentity>[1];
   identity: ReturnType<typeof usageIdentity>;
-  checkpoint_version: string; product_version: string; version: string; version_sequence: number;
+  checkpoint_version: string | null; product_version: string; version: string; version_sequence: number;
   retry: boolean; measurement_gap: boolean;
   duration_ms: number | null; token_usage: ReturnType<typeof measure> | null;
   manual_start: boolean; first_review: boolean; pass: boolean | null; cancelled_by_operator: boolean;
@@ -432,20 +478,22 @@ export function usageReport(project: string) {
     if (!await hasUsage(client)) throw new ProjectError(409, 'Token statistics require migration 034.');
     const { rows: [projectState] } = await client.query<{
       id: string; at: Date; auto_workflow: boolean; budget_history: BudgetEvent[];
-      has_resolution: boolean; has_turn_evidence: boolean; has_retries: boolean;
+      has_resolution: boolean; has_turn_evidence: boolean; has_retries: boolean; runs: boolean;
     }>(
       `SELECT id, now() AS at, auto_workflow, budget_history,
          EXISTS (SELECT 1 FROM public.schema_migrations WHERE version=38) AS has_resolution,
          EXISTS (SELECT 1 FROM public.schema_migrations WHERE version=44) AS has_turn_evidence,
-         EXISTS (SELECT 1 FROM public.schema_migrations WHERE version=35) AS has_retries
+         EXISTS (SELECT 1 FROM public.schema_migrations WHERE version=35) AS has_retries,
+         EXISTS (SELECT 1 FROM public.schema_migrations WHERE version=74) AS runs
        FROM public.projects WHERE id=$1`, [project]);
     if (!projectState) throw new ProjectError(404, 'Project not found.');
-    const scopes = await budgets(client, project);
-    const { has_resolution, has_turn_evidence, has_retries, ...state } = projectState;
+    const { has_resolution, has_turn_evidence, has_retries, runs, ...state } = projectState;
+    const scopes = await budgets(client, project, runs);
     const { rows } = await client.query<Job & { result: string | null; snapshot: Parameters<typeof validateReview>[2]; package_plan: Parameters<typeof validateReview>[3];
       execution_id: string | null; turn_evidence: Parameters<typeof usageIdentity>[2] }>(
       `WITH automatic AS (${automaticJobIdsSql})
       SELECT NOT EXISTS (SELECT 1 FROM automatic WHERE job=j.id::text) AS manual_start,
+        ${runs ? 'mr.id' : 'NULL::uuid'} AS milestone_run_id, ${runs ? reservedApi : 'NULL::text'} AS reserved_api_microusd,
         j.id, j.checkpoint_revision_id AS revision, cv.id AS checkpoint_version, cv.status AS checkpoint_status, c.id AS checkpoint,
         j.definition_snapshot->'session_binding'->>'mode' AS session_mode, j.definition_snapshot->>'source_review' AS source_review,
         ${has_resolution ? 'j.start_resolution' : 'NULL::jsonb'} AS start_resolution,
@@ -460,9 +508,10 @@ export function usageReport(project: string) {
         j.executor, j.ai_profile->>'provider' AS provider, j.ai_profile->>'strategy' AS strategy, j.ai_profile->'version' AS profile_version, j.codex_profile,
         encode(sha256(convert_to(j.prompt,'UTF8')),'hex') AS prompt_sha256,
         j.created_at, j.started_at, j.finished_at, j.cancel_requested_at IS NOT NULL AS cancelled_by_operator,
-        (extract(epoch FROM j.finished_at-j.started_at)*1000)::float8 AS duration_ms, j.token_usage,
+        ${durationMs} AS duration_ms, j.token_usage,
         CASE WHEN j.job_type='REVIEW' THEN j.result END AS result, j.definition_snapshot->'review_snapshot' AS snapshot, j.definition_snapshot->'package_review' AS package_plan
-       ${joins} JOIN public.project_versions pv ON pv.id=cv.project_version_id
+       ${usageJoins(runs)} JOIN public.project_versions pv ON pv.project_id=j.project_id AND
+         pv.id=${runs ? 'coalesce(mr.version_id,cv.project_version_id)' : 'cv.project_version_id'}
        WHERE j.project_id=$1 AND j.executor<>'shell' ORDER BY j.created_at,j.id`, [project]);
     const { rows: decisions } = await client.query(
       `SELECT g.revision_id, entry->'decision'->>'criterion' AS criterion, entry->'decision'->>'at' AS at
@@ -472,8 +521,9 @@ export function usageReport(project: string) {
     await client.query('COMMIT');
     const seen = new Set<string>();
     const jobs = rows.map(({ result, snapshot, ...job }) => {
-      job.first_review = job.job_type === 'REVIEW' && !seen.has(job.revision);
-      if (job.first_review) seen.add(job.revision);
+      const scope = job.milestone_run_id ?? job.revision;
+      job.first_review = job.job_type === 'REVIEW' && !!scope && !seen.has(scope);
+      if (job.first_review && scope) seen.add(scope);
       const review = result && snapshot && job.status === 'completed' ? validateReview(result, job.id, snapshot, job.package_plan).data : null;
       job.pass = review ? review.criteria.every(item => item.verdict === 'PASS') &&
         (review.core_tests ?? []).every(item => item.status === 'pass') : null;
@@ -483,7 +533,9 @@ export function usageReport(project: string) {
     const checkpointKey = (j: Job) => ({ checkpoint: j.checkpoint, milestone_number: j.milestone_number,
       checkpoint_number: j.checkpoint_number });
     const roadmapOrder = (a: ReturnType<typeof checkpointKey>, b: ReturnType<typeof checkpointKey>) =>
-      a.milestone_number - b.milestone_number || a.checkpoint_number - b.checkpoint_number;
+      a.milestone_number - b.milestone_number || (a.checkpoint_number ?? 0) - (b.checkpoint_number ?? 0);
+    const revisionJobs = jobs.filter(j => j.checkpoint !== null);
+    const runJobs = Map.groupBy(jobs.filter(j => j.milestone_run_id), j => j.milestone_run_id!);
     const booked = summarize(jobs);
     const measured = summarize(jobs, true);
     // Session growth is booked once in the existing ledger, but neither a
@@ -492,12 +544,14 @@ export function usageReport(project: string) {
     return { version: 2, ...state, scopes, jobs, manual_decisions: decisions,
       project: { ...booked, measured_known: measured.known, session_only_known: sessionOnly, manual_decisions: decisions.length },
       milestones: group(jobs, j => ({ milestone: j.milestone })),
-      checkpoints: group(jobs, checkpointKey, true).sort(roadmapOrder),
-      checkpoint_versions: group(jobs, j => ({ ...checkpointKey(j), checkpoint_version: j.checkpoint_version,
+      milestone_runs: Array.from(runJobs, ([milestone_run_id, members]) => ({ milestone_run_id,
+        milestone: members[0].milestone, product_version: members[0].product_version, ...runTotals(members) })),
+      checkpoints: group(revisionJobs, checkpointKey, true).sort(roadmapOrder),
+      checkpoint_versions: group(revisionJobs, j => ({ ...checkpointKey(j), checkpoint_version: j.checkpoint_version,
         product_version: j.product_version, version: j.version, version_sequence: j.version_sequence,
         status: j.checkpoint_status }), true).sort((a, b) => roadmapOrder(a, b) || a.version_sequence - b.version_sequence),
       models: group(jobs, j => ({ executor: j.executor, provider: j.provider, ...j.identity }), true),
-      sessions: group(jobs.filter(j => j.session_id), j => ({ executor: j.executor, provider: j.provider, agent: j.assigned_agent_id, session: j.session_id })),
+      sessions: group(jobs.filter(j => j.session_id), j => ({ milestone_run_id: j.milestone_run_id, executor: j.executor, provider: j.provider, agent: j.assigned_agent_id, session: j.session_id })),
       profiles: group(jobs, j => ({ executor: j.executor, provider: j.provider, ...j.identity, strategy: j.strategy }), true) };
   });
 }

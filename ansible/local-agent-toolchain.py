@@ -22,7 +22,7 @@ sys.path[:0] = [str(INSTALL / "files"), str(ANSIBLE / "roles/roadmapper_external
 import host as controller
 from database import Database
 from release_version import PUBLIC_VERSION
-from update import Update, controlled, digest, history, migrations, release_info
+from maintenance import InstalledRelease, controlled, digest, history, migrations, release_info
 from deploy import DeploymentError, present, read_regular, require, sync_directory
 from toolchain import LOCAL_TOOLCHAIN_DROPIN, ToolchainHost, execute, read_lock, stopped
 from toolchain_probe import SETTINGS
@@ -58,8 +58,7 @@ class LocalAgent(ToolchainHost):
         self.config = controller.CONFIG / "agent.json"
         self.current = controller.PREFIX / "current"
         self.review_agent = self.current / "bin/roadmapper-agent"
-        self.verifier = Update(None, None)
-        self.verifier.allow_external_agents = True
+        self.verifier = InstalledRelease()
         self.stop_requested = False
         self.restarting = False
 
@@ -70,8 +69,8 @@ class LocalAgent(ToolchainHost):
         for path in (controller.CONFIG, controller.PREFIX, controller.STATE, self.state):
             self.directory(path, self.root_uid)
             self.trusted_parents(path)
-        require(not any(present(path) for path in (controller.CONFIG / "update-pending.json",
-                    controller.STATE / "restore-pending.json")), "Complete controller update or restore recovery first.")
+        require(not any(present(path) for path in (controller.CONFIG / "backup-pending.json",
+                    controller.STATE / "restore-pending.json")), "Complete controller backup or restore recovery first.")
         marker = controller.CONFIG / "install.json"
         raw = read_regular(marker, 16384, self.private)
         settings = json.loads(raw)
@@ -87,7 +86,7 @@ class LocalAgent(ToolchainHost):
         require(self.binary.stat().st_mode & 0o111 and not self.binary.stat().st_mode & 0o7000
                 and digest(self.binary) == binary_hash, "Installed Agent binary differs from the selected payload.")
         self.version, self.build = release_info(source)
-        require(self.version == PUBLIC_VERSION, "Expected installed public Roadmapper 3.0.0.")
+        require(self.version == PUBLIC_VERSION, f"Expected installed public Roadmapper {PUBLIC_VERSION}.")
         if self.name == controller.DEFAULT_AGENT:
             require(not any(present(path) for path in (Path("/etc/roadmapper-agent"), Path("/opt/roadmapper-agent"))),
                     "Mixed controller/external Agent paths.")
@@ -113,7 +112,7 @@ class LocalAgent(ToolchainHost):
             self.directory(codex_home, self.user.pw_uid, 0o700)
         self.verifier.db = db
         self.verifier.spool = self.spool
-        self.verifier.candidate = source
+        self.verifier.source = source
         self.verifier.account = self.name
         print(f"Installed controller: {self.version} · {self.build}; payload {checksum}; Agent binary {binary_hash}")
         print(f"Agent: {self.service}; {self.agent_id}; workspace {self.workspace}; Codex home {codex_home}")
@@ -273,7 +272,7 @@ def main():
         agent.platform_check()
         agent.check_lock_parent()
         require(agent.ubuntu_version() == "26.04", "The public controller package requires Ubuntu 26.04.")
-        # Controller install, update and recovery use the same directory lock.
+        # Controller install and recovery use the same directory lock.
         directory = os.open("/run/lock", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)

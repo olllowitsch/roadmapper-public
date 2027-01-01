@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 TAG = None
 ASSETS = {}
+REPOSITORY = "olllowitsch/roadmapper-public"
 
 
 def require(ok, message):
@@ -76,6 +77,14 @@ def unpack(path, directory):
     actual = {str(p.relative_to(root)): digest(p) for p in root.rglob("*")
               if p.is_file() and p != root / "SHA256SUMS"}
     require(actual == sums and actual, "Innere SHA-256-Prüfung fehlgeschlagen.")
+    binding = json.loads((root / "SOURCE-BINDING.json").read_bytes())
+    require(isinstance(binding, dict) and set(binding) == {
+                "repository", "tag", "version", "schema", "source_archive_sha256", "source_manifest_sha256"}
+            and binding["repository"] == REPOSITORY and binding["tag"] == TAG == "v4.0.0"
+            and binding["version"] == TAG[1:] and binding["schema"] == 76
+            and all(re.fullmatch("[a-f0-9]{64}", binding[field])
+                    for field in ("source_archive_sha256", "source_manifest_sha256")),
+            "Herkunft, Version oder Schema des Pakets weicht ab.")
     payload = root / "payload.tar.gz"
     if payload.exists():
         with tarfile.open(payload, "r:gz") as inner:
@@ -92,7 +101,7 @@ def platform_check():
     info = platform.freedesktop_os_release()
     require(platform.system() == "Linux" and platform.machine() == "x86_64"
             and info["ID"] == "ubuntu" and (info["VERSION_ID"], sys.version_info[:2]) == ("26.04", (3, 14)),
-            "Roadmapper v3.0.0 erfordert Ubuntu 26.04 amd64 mit System-Python 3.14 und python3-venv.")
+            "Roadmapper v4.0.0 erfordert Ubuntu 26.04 amd64 mit System-Python 3.14 und python3-venv.")
     require(datetime.now(timezone.utc).year >= 2026, "Systemzeit falsch. UTC und NTP prüfen.")
     if Path("/run/systemd/system").is_dir():
         result = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
@@ -124,17 +133,10 @@ def deploy(args, root, venv):
     if args.action == "setup":
         cmd = ["bash", root / "ansible/install-local.sh", venv, args.operator]
         check, apply = [*cmd, "--check"], cmd
-    elif args.action == "update":
-        cmd = ["bash", root / "ansible/update-local.sh", venv, args.source]
-        check, apply = cmd, [*cmd, "--apply"]
     elif args.action == "agent":
-        config = json.loads(args.agent.read_text())
-        require(isinstance(config, dict) and set(config) <= {"agent_action", "agent_id", "agent_credential_file",
-                "agent_ca_file", "agent_workspaces", "agent_maintenance_confirmed", "agent_toolchain_lock"},
-                "Unzulässige Agent-Optionen.")
         archive = root / f"roadmapper-external-agent-{TAG[1:]}-linux-amd64.tar.gz"
         require(archive.is_file(), "Agent-Archiv passt nicht zum Release-Tag.")
-        config.update(agent_archive=str(archive), agent_version=TAG[1:], agent_sha256=digest(archive))
+        config = dict(args.agent, agent_archive=str(archive), agent_version=TAG[1:], agent_sha256=digest(archive))
         apply = [venv / "bin/ansible-playbook", "-i", root / "ansible/inventory.yml",
                  root / "ansible/agent.yml", "-e", json.dumps(config)]
         check = [*apply, "--check"]
@@ -147,23 +149,27 @@ def deploy(args, root, venv):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--repo", required=True)
+    parser.add_argument("--repo", required=True, choices=[REPOSITORY])
     parser.add_argument("--tag", required=True, choices=[TAG])
-    parser.add_argument("action", choices=["bootstrap", "setup", "update", "agent", "recovery"])
+    parser.add_argument("action", choices=["bootstrap", "setup", "agent", "recovery"])
     parser.add_argument("--operator", type=Path)
     parser.add_argument("--agent", type=Path)
-    parser.add_argument("--source")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
-    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*", args.repo),
-            "Repository als OWNER/REPO angeben.")
     require((args.action == "setup") == bool(args.operator) and (args.action == "agent") == bool(args.agent)
-            and (args.action == "update") == (args.source is not None)
-            and (args.source is None or re.fullmatch("[a-f0-9]{64}", args.source))
-            and (not args.apply or args.action in ("setup", "update", "agent")),
-            "Setup benötigt --operator, Update --source mit installiertem Payload-SHA256, Agent --agent.")
+            and (not args.apply or args.action in ("setup", "agent")),
+            "Setup benötigt --operator, Agent benötigt --agent. Nur beide erlauben --apply.")
     if args.operator or args.agent:
         require((args.operator or args.agent).is_absolute(), "Absoluten Konfigurationspfad angeben.")
+    if args.agent:
+        config = json.loads(args.agent.read_text())
+        require(isinstance(config, dict) and set(config) <= {"agent_action", "agent_id", "agent_credential_file",
+                "agent_ca_file", "agent_workspaces", "agent_maintenance_confirmed", "agent_toolchain_lock"},
+                "Unzulässige Agent-Optionen.")
+        require(config.get("agent_action") in ("install", "resume", "toolchain"), "Unzulässige Agent-Aktion.")
+        require(config["agent_action"] != "toolchain" or config.get("agent_toolchain_lock"),
+                "Für die Toolchain-Wartung ist ein Lock erforderlich.")
+        args.agent = config
     os.umask(0o077)
     platform_check()
     cache = Path.home() / ".roadmapper-releases"

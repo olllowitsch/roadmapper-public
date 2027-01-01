@@ -55,6 +55,7 @@ type claudeStream struct {
 	sawOutput                      bool
 	diagnostic                     string
 	out                            executorOutput
+	watch                          *executionWatch
 	activity                       func() // M10.70: model work, not system/keep-alive events
 }
 
@@ -151,9 +152,6 @@ func (s *claudeStream) event() {
 		s.invalid = true
 		return
 	}
-	if s.activity != nil && (e.Type == "assistant" || e.Type == "user" || e.Type == "result" || (e.Type == "system" && e.Subtype == "init")) {
-		s.activity()
-	}
 	switch e.Type {
 	case "system":
 		if e.Subtype != "init" {
@@ -222,6 +220,7 @@ func (s *claudeStream) event() {
 			return
 		}
 		s.terminal = true
+		s.watch.modelEvent("turn.completed")
 		failed := e.Subtype != "success" || e.IsError == nil || *e.IsError || e.APIError != "" || e.Status >= 400 || (s.review && e.Error != "")
 		if failed {
 			if detail := claudeError(e); detail != "" {
@@ -250,6 +249,11 @@ func (s *claudeStream) event() {
 		if !failed || s.diagnostic != "login_required" {
 			s.out.usage = claudeUsage(e.Usage, failed)
 		}
+	}
+	// Only admitted events from the active session extend the idle deadline.
+	if s.activity != nil && s.initialized && !s.invalid && s.diagnostic == "" && e.Session == s.expected &&
+		(e.Type == "assistant" || e.Type == "user" || e.Type == "result" || (e.Type == "system" && e.Subtype == "init")) {
+		s.activity()
 	}
 }
 

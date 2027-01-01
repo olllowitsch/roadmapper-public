@@ -51,10 +51,11 @@ func (m *codexMonitor) report(health *healthMeasurement, a jobAgent) {
 
 type codexAdapter struct{ provider *string }
 type codexLaunch struct {
+	scratch                          string
 	local                            *ollamaRun
 	requiredRoute                    string
 	binary, home, directory, profile string
-	env, policy                      []string
+	env, policy, checkEnv            []string
 }
 
 func (codexAdapter) ForProvider(id string) executorAdapter {
@@ -67,11 +68,17 @@ func (codexAdapter) ForProvider(id string) executorAdapter {
 func (a codexAdapter) Discover() executorCapability {
 	// Provider null means the existing local CLI configuration. Never select
 	// a different endpoint, credential or login based on a server string.
-	return executorCapability{Version: 1, Executor: "codex", Provider: a.provider,
+	c := executorCapability{Version: 1, Executor: "codex", Provider: a.provider,
 		Roles:    []string{"CODE", "REVIEW", "HELPER"},
 		Profiles: []string{"restricted", "isolated-tests", "development", "development-db", "development-review", "administrative-review"},
 		Features: []string{"live", "cancel", "fresh", "resume", "extended", "review_snapshot", "model", "reasoning", "confirmation", "planner", "commands", "turns", "context", "catalog"},
 		Tokens:   "events", Quota: "windows"}
+	if a.provider == nil {
+		c.Roles = append(c.Roles, "VALIDATE")
+		c.ValidateVersion = 1
+		c.ValidatePrivate = true
+	}
+	return c
 }
 
 func (codexAdapter) Quota(ctx context.Context, home string) ([]quotaWindow, bool) {
@@ -121,7 +128,7 @@ func (c *codexLaunch) Resolve(job assignment) (startResolution, string) {
 }
 
 func (c *codexLaunch) ephemeral(job assignment) bool {
-	return c.local != nil || job.RoadmapPlanner || (c.profile == "development" || c.profile == "development-db" || job.ReviewEnvironment) && job.Session == nil
+	return c.local != nil || job.RoadmapPlanner || job.hasMilestonePlan() || (c.profile == "development" || c.profile == "development-db" || job.privateExport()) && job.Session == nil
 }
 
 // The supervisor constructs the native invocation from the same policy it
@@ -132,7 +139,7 @@ func codexProcess(c *codexLaunch, job assignment, dir string, stdout io.Writer) 
 	if c.local != nil {
 		args = append(args, "--ignore-user-config", "--ignore-rules")
 	}
-	if job.Type == "HELPER" || job.ReviewEnvironment {
+	if job.Type == "HELPER" || job.privateExport() {
 		args = append(args, "--skip-git-repo-check")
 	}
 	if c.ephemeral(job) {
@@ -194,13 +201,15 @@ func (c *codexLaunch) Command(job assignment, dir, observed string, write func([
 		if out.session != "" && stdout.evidence != nil {
 			out.turns = stdout.evidence.report()
 		}
-		limit := int64(codexResultLimit)
-		if pkg != nil {
-			limit -= 32 * 1024
-		}
 		if stdout.completed && !stdout.failed && out.session != "" {
-			if message, err := readFile(lastMessage, limit, nil); err == nil {
+			if job.Type == "VALIDATE" && !job.hasMilestonePlan() {
+				out.validationTurn = true
+			} else if message, err := readFile(lastMessage, codexResultLimit, nil); err == nil {
 				out.message = string(message)
+			} else if info, statErr := os.Stat(lastMessage); statErr == nil && info.Size() > codexResultLimit {
+				out.diagnostic = fmt.Sprintf("result has %d bytes, maximum %d bytes", info.Size(), codexResultLimit)
+			} else {
+				out.diagnostic = "missing or unreadable result"
 			}
 		}
 		return out

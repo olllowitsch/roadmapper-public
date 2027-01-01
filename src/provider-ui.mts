@@ -15,8 +15,9 @@ export function routingText(r: Routing) {
     r.billing + ' · API reservation ' + r.api_microusd + ' µUSD · approval ' + r.approval].join(' → ');
 }
 
-export function editProviders(panel: HTMLElement, data: Preferences, selected: () => Selection, save: (policy: Policy | null) => void) {
+export function editProviders(panel: HTMLElement, data: Preferences, selected: (role: 'CODE' | 'REVIEW') => Selection, save: (policy: Policy | null) => void, changed: () => void) {
   panel.replaceChildren();
+  panel.oninput = changed;
   panel.hidden = !data.providers;
   if (!data.providers) return;
   const { approval, sources, used } = data.providers;
@@ -51,7 +52,8 @@ export function editProviders(panel: HTMLElement, data: Preferences, selected: (
     input.checked = checked;
     input.onchange = () => update(input.checked);
   }
-  add(panel, 'summary', 'Provider quotas and switching · ' + (approval ? 'Enabled' : 'Off'));
+  add(panel, 'p', 'Approve or disable the policy separately. Save AI defaults only saves profiles.');
+  add(panel, 'h4', 'Provider quotas and switching · ' + (approval ? 'Enabled' : 'Off'));
   add(panel, 'p', 'Account slot · ' + data.catalog.name + ' · ' + data.catalog.agent_id +
     '. Reopen project defaults for current measurements.');
   for (const s of sources) {
@@ -82,13 +84,14 @@ export function editProviders(panel: HTMLElement, data: Preferences, selected: (
     const rule = draft[role];
     add(panel, 'h3', role);
     number(panel, role + ' minimum quality (0–100)', rule.min_quality, v => rule.min_quality = v, 100);
-    const features = add(panel, 'details');
-    add(features, 'summary', 'Additional required capabilities');
+    const features = add(panel, 'section');
+    add(features, 'h4', 'Additional required capabilities');
     for (const feature of ['confirmation','commands','turns','context','resume','extended'] as const)
       check(features, feature, rule.required_features.includes(feature), v => rule.required_features = v
         ? [...rule.required_features, feature] : rule.required_features.filter(f => f !== feature));
     const list = add(panel, 'ol');
-    function render() {
+    function render(modified = true) {
+      if (modified) changed();
       list.replaceChildren();
       for (const [i,p] of rule.profiles.entries()) {
         const row = add(list, 'li', [name(p), p.reasoning_effort, p.billing].filter(Boolean).join(' · '));
@@ -103,9 +106,9 @@ export function editProviders(panel: HTMLElement, data: Preferences, selected: (
         button(row, 'Remove', () => { rule.profiles.splice(i, 1); render(); });
       }
     }
-    render();
+    render(false);
     button(panel, 'Add selected profile to ' + role, () => {
-      const current = selected();
+      const current = selected(role);
       const cap = data.catalog.executors.find(c => c.executor === current.executor && c.provider === current.provider);
       rule.profiles.push({ ...current, billing: cap?.billing?.kind ?? 'included', quality: 0, max_api_microusd: 0,
         data_approved: false, reserve_percent: 0, unknown: 'block' });

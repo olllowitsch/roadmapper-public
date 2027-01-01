@@ -5,14 +5,15 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
 import uuid
 
-from host import CONFIG, PREFIX, STATE, atomic, call, exists, local_agent_files, read_password, require
+from host import CONFIG, PREFIX, STATE, atomic, call, exists, identity, local_agent_files, read_password, require
 
-from release_version import check_migrations, migration_history
+from release_version import SCHEMA, check_migrations, migration_history
 
 PG_ROOT = Path("/usr/lib/postgresql")
 DB = "roadmapper"
@@ -31,7 +32,38 @@ MIGRATION_TABLE_GRANTS = {
     "roadmap_planning_decisions": ("INSERT", "SELECT"),
     "roadmap_planning_reviews": ("INSERT", "SELECT"),
 }
-MIGRATION_ACL_TABLES = ", ".join(f"'{name}'" for name in (*MIGRATION_TABLE_GRANTS, "instance_settings"))
+V4_TABLE_GRANTS = {
+    "environment_candidates": ("INSERT", "SELECT"),
+    "mcp_operator_events": ("INSERT",),
+    "mcp_operator_policy": ("SELECT",),
+    "mcp_operator_requests": ("DELETE", "INSERT", "SELECT"),
+    "milestone_acceptance_forms": ("INSERT", "SELECT"),
+    "milestone_attempts": ("INSERT", "SELECT"),
+    "milestone_form_candidates": ("INSERT", "SELECT"),
+    "milestone_input_audit": ("INSERT", "SELECT"),
+    "milestone_input_evidence": ("INSERT", "SELECT"),
+    "milestone_operator_states": ("INSERT", "SELECT"),
+    "milestone_runs": ("INSERT", "SELECT"),
+    "plan_phase_activations": ("INSERT", "SELECT"),
+    "plan_phase_approvals": ("INSERT", "SELECT"),
+    "plan_phase_inspections": ("INSERT", "SELECT"),
+    "project_test_environments": ("DELETE", "INSERT", "SELECT", "UPDATE"),
+    "validation_drafts": ("INSERT", "SELECT"),
+    "validation_observations": ("INSERT", "SELECT"),
+    "validation_receipts": ("INSERT", "SELECT"),
+}
+V4_COLUMN_GRANTS = {
+    "environment_candidates": {"UPDATE": ("state", "active", "updated_at")},
+    "mcp_operator_events": {"SELECT": ("id",), "UPDATE": ("completed_at",)},
+    "mcp_operator_policy": {"UPDATE": ("mode",)},
+    "mcp_operator_requests": {"UPDATE": ("session_id", "approved_at")},
+    "milestone_operator_states": {"UPDATE": ("inputs",)},
+    "milestone_runs": {"UPDATE": ("stage", "auto", "paused", "stopped", "detail", "generation",
+                                  "candidate", "accepted_by", "expected_base", "accepted_mcp")},
+    "validation_drafts": {"UPDATE": ("draft",)},
+}
+MIGRATION_ACL_TABLES = ", ".join(f"'{name}'" for name in (*MIGRATION_TABLE_GRANTS, *V4_TABLE_GRANTS,
+                                                           "instance_settings"))
 
 
 class Database:
@@ -82,12 +114,13 @@ class Database:
         # Check the cluster's PostgreSQL administrator before making any changes.
         require(self.admin("SELECT current_user") == "postgres", "Expected local PostgreSQL administrator postgres.")
         marker = self.cfg / "database-id"
-        if not exists(marker):
+        if not require_reservation:
+            require(not exists(marker), "Existing installation database identity.")
             require(not self.admin(f"""SELECT rolname FROM pg_roles WHERE rolname IN ('{OWNER}', '{WEB}')
                 UNION ALL SELECT datname FROM pg_database WHERE datname = '{DB}'"""),
                     "Roadmapper PostgreSQL role or database already exists in this cluster.")
         else:
-            require((not require_reservation or (self.cfg / "install.json").is_file())
+            require((self.cfg / "install.json").is_file()
                     and not self.cfg.is_symlink() and not marker.is_symlink() and marker.is_file() and marker.stat().st_uid == os.geteuid()
                     and marker.stat().st_mode & 0o077 == 0
                     and re.fullmatch(rf"{cluster}:[0-9a-f-]{{36}}", marker.read_text().strip()),
@@ -95,39 +128,26 @@ class Database:
         return cluster
 
     def setup_roles(self):
+        # Both fresh install and recovery require a vacant namespace. Never
+        # adopt a marker, database or role found between preflight and setup.
         cluster = self.preflight()
         marker = self.cfg / "database-id"
-        if not exists(marker):
-            atomic(marker, f"{cluster}:{uuid.uuid4()}\n".encode())
-            self.change()
-        identity = marker.read_text().strip()
-        present = self.admin(f"""SELECT count(*) FROM pg_authid WHERE rolname IN ('{OWNER}', '{WEB}')""")
-        if present == "0":
-            # Only the parameters with superuser context require grants (PG16/18).
-            grants = self.admin("SELECT string_agg(name, ', ' ORDER BY name) FROM pg_settings WHERE context = 'superuser' "
-                                "AND name IN (" + ", ".join(f"'{p}'" for p in PARAMETERS) + ")")
-            grant_sql = f'GRANT SET ON PARAMETER {grants} TO {OWNER}, "{WEB}";' if grants else ""
-            self.admin(f"""BEGIN;
-                CREATE ROLE {OWNER} NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
-                CREATE ROLE "{WEB}" LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
-                COMMENT ON ROLE {OWNER} IS '{identity}';
-                COMMENT ON ROLE "{WEB}" IS '{identity}';
-                {grant_sql}
-                COMMIT;""")
-            self.change()
+        identity = f"{cluster}:{uuid.uuid4()}"
+        atomic(marker, f"{identity}\n".encode(), exclusive=True)
+        self.change()
+        grants = self.admin("SELECT string_agg(name, ', ' ORDER BY name) FROM pg_settings WHERE context = 'superuser' "
+                            "AND name IN (" + ", ".join(f"'{p}'" for p in PARAMETERS) + ")")
+        grant_sql = f'GRANT SET ON PARAMETER {grants} TO {OWNER}, "{WEB}";' if grants else ""
+        self.admin(f"""BEGIN;
+            CREATE ROLE {OWNER} NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+            CREATE ROLE "{WEB}" LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+            COMMENT ON ROLE {OWNER} IS '{identity}';
+            COMMENT ON ROLE "{WEB}" IS '{identity}';
+            {grant_sql}
+            COMMIT;""")
         self.check_roles(identity)
-        db_owner = self.admin(f"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '{DB}'")
-        if not db_owner:
-            self.admin(f"CREATE DATABASE {DB} OWNER {OWNER} TEMPLATE template0")
-            self.change()
-        else:
-            require(db_owner == OWNER, "The existing Roadmapper database has an unexpected owner.")
-
-        if self.admin(f"""SELECT datacl IS NOT NULL AND has_database_privilege('{WEB}', oid, 'CONNECT')
-            AND NOT EXISTS (SELECT 1 FROM aclexplode(datacl) WHERE grantee = 0)
-            FROM pg_database WHERE datname = '{DB}'""") != "t":
-            self.admin(f'BEGIN; REVOKE ALL ON DATABASE {DB} FROM PUBLIC; GRANT CONNECT ON DATABASE {DB} TO "{WEB}"; COMMIT;')
-            self.change()
+        self.admin(f"CREATE DATABASE {DB} OWNER {OWNER} TEMPLATE template0")
+        self.admin(f'BEGIN; REVOKE ALL ON DATABASE {DB} FROM PUBLIC; GRANT CONNECT ON DATABASE {DB} TO "{WEB}"; COMMIT;')
         require(self.rows("SELECT current_user", os_user=WEB, role=WEB) == WEB,
                 "The roadmapper-web service user cannot authenticate via the selected PostgreSQL socket.")
         unrelated = subprocess.run(self.command(self.bin / "psql", "-XAtqw", "-c", "SELECT 1",
@@ -152,28 +172,24 @@ class Database:
                 f.flush()
                 os.fsync(f.fileno())
                 call(self.bin / "pg_restore", "--list", temp)
-                temp.replace(destination)
+                os.link(temp, destination)
             finally:
                 temp.unlink(missing_ok=True)
 
     def backup(self):
         backup = self.state / "pre-install.dump"
-        if not exists(backup):
-            self.dump(backup)
-        call(self.bin / "pg_restore", "--list", backup)
+        require(not exists(backup), "Existing pre-install database backup.")
+        self.dump(backup)
+        call(self.bin / "pg_restore", "--exit-on-error", "--file=/dev/null", backup)
 
     def migration_history(self):
         if self.rows("SELECT to_regclass('public.schema_migrations') IS NOT NULL") == "f":
             return []
         return self.rows("SELECT version || '|' || name FROM public.schema_migrations ORDER BY version").splitlines()
 
-    def check_schema(self, *, allow_empty=False):
-        history = self.migration_history()
-        if not history and allow_empty:
-            require(self.rows("SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace") == "0",
-                    "Roadmapper database contains objects without a migration history.")
-            return False
-        require(history == migration_history(), "Unexpected schema history. Exact schema 061 is required.")
+    def check_schema(self):
+        require(self.migration_history() == migration_history(),
+                f"Unexpected schema history. Exact schema {SCHEMA:03d} is required.")
         require(self.rows(f"""SELECT bool_and(pg_get_userbyid(relowner) = '{OWNER}') FROM pg_class
             WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'S')""") == "t",
                 "Application tables or sequences have an unexpected owner.")
@@ -181,26 +197,23 @@ class Database:
         return True
 
     def install_preflight(self):
-        require(not any(exists(path) for path in (self.cfg / "update-pending.json", self.state / "restore-pending.json")),
-                "A pending update or restore requires recovery before installation.")
-        self.preflight(require_reservation=True)
-        marker = self.cfg / "database-id"
-        if not exists(marker):
-            return
-        roles = self.admin(f"SELECT count(*) FROM pg_roles WHERE rolname IN ('{OWNER}', '{WEB}')")
-        if roles != "0":
-            self.check_roles(marker.read_text().strip())
-        owner = self.admin(f"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '{DB}'")
-        if owner:
-            require(owner == OWNER and roles == "2", "The existing Roadmapper database is not owned by this installation.")
-            self.check_schema(allow_empty=True)
+        for path in (self.cfg / "database-id", self.cfg / "backup-pending.json", self.cfg / "update-pending.json",
+                     self.cfg / "agent-id", self.cfg / "agent-token", self.cfg / "agent.json",
+                     self.state / "restore-pending.json", self.state / "pre-install.dump"):
+            require(not exists(path), f"Existing installation state: {path}. V4 requires a fresh database.")
+        return self.preflight()
 
     def migrate(self):
         check_migrations(self.release / "migrations")
-        if not self.check_schema(allow_empty=True):
-            self.backup()
-            call(*self.command(self.release / "bin/node", self.release / "dist/migrate.js", owner=True))
-            self.change()
+        require(self.rows("SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace") == "0",
+                "V4 requires an empty database.")
+        self.backup()
+        # Bootstrap the jobs INSERT grant inside the fresh migration
+        # transaction so the conditional ACLs in 074/075 also apply.
+        command = self.command(self.release / "bin/node", self.release / "dist/migrate.js", owner=True)
+        command.insert(command.index("LC_ALL=C") + 1, "ROADMAP_INSTALL_WEB_GRANTS=1")
+        call(*command)
+        self.change()
         self.check_schema()
 
     def provision(self, entry, *args, data):
@@ -216,8 +229,11 @@ class Database:
             self.provision("provision.js", data=read_password(self.settings))
 
     def check_migration_acl(self):
-        expected = [f"{table}::{privilege}" for table, privileges in MIGRATION_TABLE_GRANTS.items()
+        grants = MIGRATION_TABLE_GRANTS | V4_TABLE_GRANTS
+        expected = [f"{table}::{privilege}" for table, privileges in grants.items()
                     for privilege in privileges]
+        expected += [f"{table}:{column}:{privilege}" for table, acl in V4_COLUMN_GRANTS.items()
+                     for privilege, columns in acl.items() for column in columns]
         expected += ["instance_settings:singleton:SELECT"] + [
             f"instance_settings:{column}:{privilege}"
             for column in ("instance_name", "weekly_reserve_percent")
@@ -239,7 +255,7 @@ class Database:
                 CASE WHEN grantee = 0 OR is_grantable THEN ':unsafe' ELSE '' END
             FROM acl WHERE grantee IN (0, '{WEB}'::regrole)""").splitlines()
         require(sorted(rows) == sorted(expected),
-                "Unexpected Roadmapper web privileges on migration-managed schema 061 tables.")
+                f"Unexpected Roadmapper web privileges on migration-managed schema {SCHEMA:03d} tables.")
 
     def grant_web(self):
         self.check_migration_acl()
@@ -309,7 +325,20 @@ class Database:
         require(not agent.is_symlink() and agent.read_bytes() == expected, f"Unexpected local agent configuration: {agent}")
 
     def setup(self):
+        from maintenance import HEX, controlled, migrations, release_info
+
         self.install_preflight()
+        # Verify the reservation and immutable payload again at the database
+        # write boundary. A standalone invocation must not adopt a release.
+        controlled(self.cfg, stat.S_ISDIR)
+        reservation = controlled(self.cfg / "install.json", stat.S_ISREG, private=True)
+        digest = self.settings["payload_sha256"]
+        require(reservation.read_bytes() == identity(self.settings) and HEX.fullmatch(digest)
+                and self.release.is_symlink() and os.readlink(self.release) == digest,
+                "Invalid installation reservation or release link.")
+        tree = controlled(self.release.parent / digest, stat.S_ISDIR)
+        release_info(tree)
+        migrations(tree)
         self.setup_roles()
         self.migrate()
         self.provision_operator()
@@ -355,8 +384,10 @@ if __name__ == "__main__":
         elif action == ["heartbeat"]:
             require(db.heartbeat(), "No recent authenticated heartbeat for the bundled local agent.")
             print("ok")
-        else:
+        elif not action:
             print("changed" if db.setup() else "ok")
+        else:
+            raise ValueError("Unknown database operation.")
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
         print(f"Roadmapper PostgreSQL: {error}", file=sys.stderr)
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:

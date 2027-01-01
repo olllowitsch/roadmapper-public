@@ -1,5 +1,5 @@
 import type { readDashboard, DashboardTarget } from './dashboard.js';
-import { jobDuration, label, paintJobStatus, visualJobStatus } from './job-grid.mjs';
+import { jobDuration, jobStatusLabel, paintJobStatus, visualJobStatus } from './job-grid.mjs';
 
 type Dashboard = Awaited<ReturnType<typeof readDashboard>>;
 
@@ -47,7 +47,7 @@ export function mountDashboard(open: (id: string, signal: AbortSignal, target?: 
       for (const cp of card.active) {
         const line = document.createElement('div');
         line.append(link(cp.label, card.id, cp));
-        if (cp.ready) line.append(' · Awaiting personal acceptance');
+        if (cp.ready && !card.readonly) line.append(' · Awaiting personal acceptance');
         active.append(line);
       }
       if (!active.childElementCount) active.textContent = '—';
@@ -63,7 +63,7 @@ export function mountDashboard(open: (id: string, signal: AbortSignal, target?: 
           icon.setAttribute('aria-hidden', 'true');
           status.title = review.title;
           status.append(icon, ' ' + review.title);
-        } else status.textContent = label(job.status);
+        } else status.textContent = jobStatusLabel(job);
         line.append(status, ' · ', link(job.title || job.job_type, card.id, { ...job, job: job.id }),
           ' · ' + job.job_type + ' · ' + job.agent);
         if (job.started_at) {

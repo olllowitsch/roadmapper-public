@@ -9,8 +9,12 @@ import { reviewSnapshot, validateReview } from './review.js';
 import type { PackageReviewPlan } from './package-regressions.js';
 import { checkpointVersionSql } from './roadmap-version.js';
 
-export const planningText = (max: number) => z.string().trim().min(1).max(max)
-  .refine(text => text.isWellFormed() && !text.includes('\0'));
+export function planningExcerpt(value: string, limit: number) {
+  return value.length <= limit ? value : value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '') + '… [excerpt]';
+}
+
+export const planningText = z.string().min(1)
+  .refine(text => !!text.trim() && text.isWellFormed() && !text.includes('\0'));
 export const planningItemId = z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i)
   .transform(value => value.toLowerCase());
 export const planningSelection = z.discriminatedUnion('scope', [
@@ -53,7 +57,7 @@ function documentedReplay(criterion_id: string, text: string): ReviewRegression 
   const match = /(?:^|\s)(?:reproduction|steps to reproduce|repro|action|reproduktion|aktion):\s*(.+?)\s(?:expected(?: result)?|soll(?:-ergebnis)?):\s*(.+?)\s(?:observed(?: result)?|actual(?: result)?|ist(?:-ergebnis)?):\s*(.+)$/isu.exec(text);
   if (!match) return;
   const fields = match.slice(1).map(value => value.trim());
-  if (fields.some(value => !value || value.length > 4000) || fields[1] === fields[2]) return;
+  if (fields.some(value => !value) || fields[1] === fields[2]) return;
   const [action, expected_result, evidence] = fields;
   return { criterion_id, action, expected_result, evidence };
 }
@@ -267,7 +271,7 @@ export function comparePlanningSnapshots(previous: { id: string; basis: Snapshot
     if (before.plan_hash !== row.plan_hash) changed.push('plan');
     return changed.length ? [{ id: row.id, changed, before: {
       revision_id: before.revision_id, plan_hash: before.plan_hash,
-      definition: Object.fromEntries(edits.map(key => [key, before.definition[key]?.slice(0, 1000) ?? null])),
+      definition: Object.fromEntries(edits.map(key => [key, before.definition[key] == null ? null : planningExcerpt(before.definition[key], 1000)])),
     } }] : [];
   });
   return { review_id: previous.id, changes, removed: [...prior.keys()] };

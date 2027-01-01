@@ -36,7 +36,8 @@ type isolatedPlan struct {
 
 type isolatedOrder struct {
 	Workspace string          `json:"workspace_id"`
-	Revision  string          `json:"revision_id"`
+	Run       string          `json:"milestone_run_id,omitempty"`
+	Revision  string          `json:"revision_id,omitempty"`
 	Version   int             `json:"plan_version"`
 	Plan      json.RawMessage `json:"plan"`
 }

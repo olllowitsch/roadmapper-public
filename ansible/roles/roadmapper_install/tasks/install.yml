@@ -48,6 +48,21 @@
   register: rm_publish
   changed_when: rm_publish.stdout == 'changed'
 
+- name: Read and verify the installed build and all migrations as both runtime users
+  ansible.builtin.command:
+    chdir: "{{ rm_release }}"
+    argv:
+      - runuser
+      - "-u"
+      - "{{ item }}"
+      - "--"
+      - "{{ rm_release }}/bin/node"
+      - "-e"
+      - "require(process.argv[1] + '/dist/installation-build.js').checkInstalledRelease(process.argv[1])"
+      - "{{ rm_release }}"
+  loop: [postgres, roadmapper-web]
+  changed_when: false
+
 - name: Prepare and verify PostgreSQL schema, roles, operator login and agent registration
   ansible.builtin.command:
     argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/database.py"]
@@ -189,7 +204,7 @@
   changed_when: rm_nginx.stdout == 'changed'
   when: rm_settings.proxy == 'nginx_existing'
 
-- name: Verify HTTPS identity and trust from the local agent user
+- name: Verify HTTPS login and the native MCP bearer challenge from the local agent user
   ansible.builtin.command:
     argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/host.py", https]
     stdin: "{{ rm_settings | to_json }}"

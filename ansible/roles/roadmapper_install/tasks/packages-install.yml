@@ -42,7 +42,7 @@
   when: rm_settings.install_packages
 
 - name: Start the prepared Ubuntu default cluster only with dedicated-host authorization
-  when: rm_settings.install_packages and rm_pg_ready.rc != 0
+  when: rm_bootstrap_pg and rm_pg_ready.rc != 0
   block:
     - name: Require the stock endpoint before starting a cluster
       ansible.builtin.assert:

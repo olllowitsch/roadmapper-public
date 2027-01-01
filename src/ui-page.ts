@@ -18,12 +18,12 @@ export function statusSummary({ severity }: Status): string {
 export function uiPage(name: string, version: string, database: Status, migrations: Status, build?: InstallationBuild): string {
   const title = escapeHtml(name);
   const severity = migrations.severity;
-  const buildDetails = [build?.commit, build?.builtAt, build?.installedCheckpoint].filter(Boolean).join('\n');
+  const buildDetails = [build?.commit, build?.tree && 'Tree ' + build.tree, build?.builtAt, build?.installedCheckpoint].filter(Boolean).join('\n');
   const archive = agentArchiveName(version);
   const effortOptions = `<option value="">CLI default</option>
                           <option>none</option><option>minimal</option><option>low</option><option>medium</option>
                           <option>high</option><option>xhigh</option><option>max</option><option>ultra</option>`;
-  const strategyOptions = `<option value="manual">Manual / prepared review</option><option value="coherent">Coherent checkpoint + optional additions</option><option value="focused">Focused checkpoint + targeted context</option>`;
+
   return `<!doctype html>
 <html lang="en" class="dapp-document">
 <head>
@@ -50,196 +50,64 @@ export function uiPage(name: string, version: string, database: Status, migratio
         <option value="agents">Agents</option><option value="health">System Health</option>
       </select>
       <button id="health-header" type="button" aria-controls="system-panel"><span class="status-icon" data-severity="unknown" aria-hidden="true"></span>System Health Unknown</button>
-      <button id="settings-open" type="button" aria-haspopup="dialog" aria-controls="settings-dialog">Settings</button>
+      <button id="settings-open" type="button" aria-haspopup="dialog" aria-controls="settings-dialog">General Settings</button>
+      <button id="project-settings-open" type="button" aria-haspopup="dialog" aria-controls="project-settings">Project Settings</button>
       <a href="/operator-sessions">Operator sessions</a>
       <form method="post" action="/logout"><button type="submit">Sign out</button></form>
     </header>
     <dialog id="settings-dialog" aria-labelledby="settings-heading">
-      <h2 id="settings-heading">Settings</h2>
-      <form id="settings-form">
-        <label for="instance-name">Instance name</label>
+      <h2 id="settings-heading">General Settings</h2>
+      <div class="dialog-body">
+      <form id="settings-form" class="field-rows">
+        <label for="instance-name">Title</label>
         <input id="instance-name" type="text" value="${title}" maxlength="200" required autofocus>
+
         <label id="weekly-reserve-setting" hidden>
           Fixed weekly quota reserve (%)
           <input id="weekly-reserve-percent" type="number" min="0" max="100" step="1" required disabled>
         </label>
-        <div id="settings-error" role="alert" class="dialog-error"></div>
-        <div class="project-actions">
-          <button type="submit">Save settings</button>
-          <button id="settings-close" type="button">Cancel</button>
-        </div>
+      <label for="quota-source">Codex quota source</label>
+      <div id="codex-quota">
+        <select id="quota-source" aria-label="Codex quota source"><option value="">Select quota source</option></select>
+      </div>
       </form>
-    </dialog>
-    <main class="dapp-workspace">
-      <section id="dashboard" class="panel-body" aria-labelledby="dashboard-heading" hidden>
-        <h2 id="dashboard-heading">Project dashboard</h2>
-        <p id="dashboard-message" role="status"></p>
-        <h3>Active projects</h3><div id="dashboard-projects"></div>
-        <details id="dashboard-archive"><summary>Archived projects</summary><ul></ul></details>
-      </section>
-      <div class="dapp-workspace__content">
-        <section id="installation" class="panel-body">
-          <div class="project-controls" hidden>
-            <label for="active-project">Active projects</label>
-            <select id="active-project" disabled><option value="">Loading…</option></select>
-            <button type="button" id="new-project" disabled>New project</button>
-            <details id="project-archive">
-              <summary>Archived projects</summary>
-              <label class="project-archive-label" for="archived-project">Select archived project</label>
-              <select id="archived-project" disabled><option value="">Loading…</option></select>
-            </details>
-          </div>
-          <nav id="roadmap-sidebar" aria-labelledby="roadmap-tree-label" hidden>
-            <h2 id="roadmap-tree-label">Roadmap</h2>
-            <button type="button" id="auto-workflow" disabled>Auto-Workflow · Loading…</button>
-            <div id="workflow-error" role="alert"></div>
-            <details id="development-run" hidden>
-              <summary>Bounded development run</summary>
-              <div id="development-run-status" role="status"></div>
-              <fieldset id="development-run-correction" hidden>
-                <legend>Correct blocked package in this private run</legend>
-                <p id="development-run-correction-target"></p>
-                <label for="development-run-correction-finding">Finding</label>
-                <textarea id="development-run-correction-finding" rows="2" maxlength="1500"></textarea>
-                <label for="development-run-correction-evidence">Evidence</label>
-                <textarea id="development-run-correction-evidence" rows="2" maxlength="1500"></textarea>
-                <label for="development-run-correction-scope">Correction scope</label>
-                <textarea id="development-run-correction-scope" rows="2" maxlength="1500"></textarea>
-                <label for="development-run-correction-note">Operator note (optional)</label>
-                <textarea id="development-run-correction-note" rows="2"></textarea>
-                <button type="button" id="development-run-correct">Correct package and continue run</button>
-              </fieldset>
-              <details id="development-review-policy" hidden>
-                <summary>Review policy</summary>
-                <form>
-                  <label for="review-policy-target">Scope</label>
-                  <select id="review-policy-target"></select>
-                  <label for="review-policy-value">Policy</label>
-                  <select id="review-policy-value"></select>
-                  <button type="submit">Save review policy</button>
-                  <button type="button" id="milestone-review-policy" hidden></button>
-                </form>
-              </details>
-              <form id="development-run-form" hidden>
-                <p id="development-run-workspace"></p>
-                <label for="development-run-start">Start checkpoint</label>
-                <select id="development-run-start" required></select>
-                <label for="development-run-end">End checkpoint</label>
-                <select id="development-run-end" required></select>
-                <label id="development-run-private-option" hidden><input type="checkbox" id="development-run-private"> Private batch</label>
-                <label id="development-run-milestone-option" hidden><input type="checkbox" id="development-run-milestone"> Private Milestone mode</label>
-                <fieldset id="development-run-deferrals" hidden><legend>Approve deferral for these personal criteria</legend></fieldset>
-                <div id="milestone-review-preview" hidden></div>
-                <button type="submit">Review run scope</button>
-              </form>
-              <button type="button" id="development-run-pause" hidden>Pause after checkpoint</button>
-              <button type="button" id="development-run-resume" hidden>Resume run</button>
-              <button type="button" id="development-run-stop" hidden>Stop run</button>
-              <div id="development-run-evidence" hidden></div>
-              <fieldset id="development-run-renewals" hidden><legend>Approve deferrals for the changed scope</legend></fieldset>
-              <button type="button" id="development-run-rebuild" hidden>Review changed definitions</button>
-              <button type="button" id="development-run-recover" hidden>Rebuild from inconsistent Git ref</button>
-              <button type="button" id="development-run-approve" hidden>Confirm selected criteria</button>
-              <button type="button" id="development-run-reject" hidden>Reject and rebuild from selection</button>
-              <button type="button" id="development-run-integrate" hidden>Approve Git integration</button>
-              <button type="button" id="development-run-discard" hidden>Discard private batch</button>
-              <details id="development-run-history" hidden>
-                <summary>Earlier Milestone runs</summary>
-                <label for="development-run-previous">Run history (read-only)</label>
-                <select id="development-run-previous"></select>
-                <div id="development-run-previous-evidence"></div>
-              </details>
-              <div id="development-run-error" role="alert"></div>
-            </details>
-            <div id="weekly-protection" hidden>
-              <label for="weekly-source">Weekly quota protection</label>
-              <select id="weekly-source" disabled></select>
-              <div id="weekly-status" role="status"></div>
-            </div>
-            <div id="retry-panel" hidden>
-              <div id="workflow-state" role="status"></div>
-              <div id="workflow-pauses"></div>
-              <details>
-                <summary>Automatic CODE Retries</summary>
-                <label for="retry-limit">Project limit per revision</label>
-                <input type="number" min="0" step="1" id="retry-limit" required>
-                <p>0 disables corrections. Suggested limit when enabling: 3. Increasing the limit approves additional retries. Resume separately.</p>
-                <button type="button" id="save-retries">Save retry limit</button>
-                <div id="retry-history"></div>
-              </details>
-              <div id="retry-message" role="alert"></div>
-            </div>
-            <details id="token-budget" hidden>
-              <summary>Token usage and targets</summary>
-              <p>Optional targets highlight reported usage for comparison. Jobs continue when a target is reached or token measurements are incomplete. Leave a field empty to clear its target.</p>
-              <button type="button" id="usage-refresh">Refresh statistics</button>
-              <button type="button" id="usage-export" disabled>Export JSON</button>
-              <div id="usage-message" role="status"></div>
-              <div id="usage-data"></div>
-            </details>
-            <div class="project-controls" id="version-controls">
-              <label for="roadmap-version">Product version</label>
-              <select id="roadmap-version"></select>
-              <label for="roadmap-view">View</label>
-              <select id="roadmap-view" disabled>
-                <option value="all">All functions</option>
-                <option value="changes">Changes only</option>
-              </select>
-              <div id="roadmap-progress" aria-live="polite"></div>
-              <button type="button" id="product-version-new">New product version</button>
-              <form id="product-version-form" hidden>
-                <label for="version-name">Version name</label>
-                <input id="version-name" required>
-                <button type="submit">Create product version</button>
-                <button type="button" id="product-version-cancel">Cancel</button>
-              </form>
-              <div id="product-version-message" aria-live="polite"></div>
-              <section id="product-release" aria-label="Product release" hidden>
-                <div id="product-release-status" aria-live="polite"></div>
-                <div id="product-release-error" role="alert" class="dialog-error"></div>
-                <button type="button" id="product-release-action" hidden></button>
-                <details id="product-release-notes" hidden>
-                  <summary>Release notes</summary>
-                  <pre></pre>
-                </details>
-              </section>
-            </div>
-            <button type="button" id="planning-review-open" disabled>Planning review…</button>
-            <button type="button" id="milestone-new">New milestone</button>
-            <div id="roadmap-tree-message" aria-live="polite"></div>
-            <button type="button" id="roadmap-retry" hidden>Retry loading roadmap</button>
-            <ul id="roadmap-tree"></ul>
-          </nav>
-        </section>
-        <section id="details">
-          <div id="detail-tabs" role="tablist" aria-label="Details" hidden>
-            <button type="button" role="tab" id="system-tab" aria-controls="system-panel" aria-selected="true" value="system">System status</button>
-            <button type="button" role="tab" id="sample-tab" aria-controls="sample-panel" aria-selected="false" tabindex="-1" value="sample">Sample grid</button>
-            <button type="button" role="tab" id="projects-tab" aria-controls="projects-panel" aria-selected="false" tabindex="-1" value="projects">Projects</button>
-            <button type="button" role="tab" id="context-tab" aria-controls="context-panel" aria-selected="false" tabindex="-1" value="context">Project context</button>
-            <button type="button" role="tab" id="backlog-tab" aria-controls="backlog-panel" aria-selected="false" tabindex="-1" value="backlog">Backlog</button>
-            <button type="button" role="tab" id="roadmap-tab" aria-controls="roadmap-panel" aria-selected="false" tabindex="-1" value="roadmap">Roadmap</button>
-            <button type="button" role="tab" id="workspaces-tab" aria-controls="workspaces-panel" aria-selected="false" tabindex="-1" value="workspaces">Workspaces</button>
-            <button type="button" role="tab" id="agents-tab" aria-controls="agents-panel" aria-selected="false" tabindex="-1" value="agents">Agents</button>
-          </div>
-          <div id="detail-content" class="dapp-tab-host">
-            <section id="system-panel" class="dapp-tab-panel panel-body" role="tabpanel" aria-labelledby="system-tab" tabindex="0" data-app-tab-panel="system" data-initial-content="true">
+      <form id="mcp-settings-form" aria-labelledby="mcp-settings-heading">
+        <h3 id="mcp-settings-heading">MCP</h3>
+        <div id="mcp-mode-help">
+          This mode applies only to MCP operator actions across all projects. It persists after sign-out and restart. Changing it clears pending requests and unused approvals.
+          <ul>
+            <li><strong>Confirm</strong> (default) requires one-time browser approval for each request. Requests and approvals have no timeout.</li>
+            <li><strong>Permit</strong> lets an authorized assistant act on your explicit order with <code>confirm=true</code>, even while you are signed out.</li>
+            <li><strong>Deny</strong> restricts these actions to the browser.</li>
+          </ul>
+        </div>
+        <div class="project-actions">
+          <label for="mcp-mode">MCP mode</label>
+          <select id="mcp-mode" aria-describedby="mcp-mode-help" disabled>
+            <option value="confirm">Confirm</option>
+            <option value="permit">Permit</option>
+            <option value="deny">Deny</option>
+          </select>
+          <button id="mcp-mode-save" disabled>Save MCP mode</button>
+          <span id="mcp-mode-feedback" role="status"></span>
+        </div>
+        <div id="mcp-mode-error" role="alert" class="dialog-error"></div>
+        <a id="mcp-operator-approvals" href="/operator-approvals" target="_blank" rel="noopener">Review, reject or revoke operator approvals (opens in a new tab)</a>
+      </form>
+      <section id="system-panel"><h3>System Status</h3>
               <dl id="central-status">
                 ${statusValue('PostgreSQL', database)}
                 ${statusValue('Schema migrations', migrations)}
                 <dt>Web request</dt><dd id="health-web">Responded</dd>
                 <dt>Last complete backup</dt><dd id="health-backup">Unknown</dd>
               </dl>
-              <h2>System Health</h2>
+              <h4>System Health</h4>
               <label for="health-scope">Health scope</label>
               <select id="health-scope"><option value="global">All hosts</option><option value="project" disabled>Selected project</option></select>
               <p id="health-summary"><span class="status-icon" data-severity="unknown" aria-hidden="true"></span>Unknown</p>
               <p id="health-information" hidden></p>
               <p>CPU and RAM come from the agent’s visible Linux /proc. Storage is limited to the filesystem views at root, workspace root and spool.</p>
-              <table id="health-table" hidden>
-                <thead><tr><th>Host</th><th>Agent version</th><th>Last contact</th><th>Health</th><th>Measurement</th><th>CPU</th><th>RAM</th><th>Storage</th><th>Codex login</th><th>Execution readiness</th></tr></thead>
-                <tbody></tbody>
-              </table>
+              <div id="health-table" class="host-grid" hidden></div>
               <section id="project-storage" hidden>
                 <h3>Project storage</h3>
                 <p id="project-stored-output"></p>
@@ -247,9 +115,171 @@ export function uiPage(name: string, version: string, database: Status, migratio
                 <ul id="project-storage-paths"></ul>
               </section>
             </section>
-            <section id="sample-panel" class="dapp-tab-panel panel-body" role="tabpanel" aria-labelledby="sample-tab" tabindex="0" data-app-tab-panel="sample" hidden inert></section>
+      </div>
+      <div class="dialog-footer">
+        <div id="settings-error" role="alert" class="dialog-error"></div>
+        <button type="submit" form="settings-form">Save settings</button>
+        <button id="settings-close" type="button">Cancel</button>
+      </div>
+    </dialog>
+    <div id="settings-feedback" role="status"></div>
+    <dialog id="project-settings" aria-labelledby="project-settings-heading">
+      <div class="settings-title">
+        <h2 id="project-settings-heading">Project Settings</h2>
+        <button type="button" id="project-settings-close">Close</button>
+      </div>
+      <div id="project-tabs" role="tablist" aria-label="Project Settings">
+            <button type="button" role="tab" id="backlog-tab" aria-controls="backlog-panel" aria-selected="false" tabindex="-1" value="backlog">Backlog</button>
+            <button type="button" role="tab" id="context-tab" aria-controls="context-panel" aria-selected="false" tabindex="-1" value="context">Project Context</button>
+            <button type="button" role="tab" id="workspaces-tab" aria-controls="workspaces-panel" aria-selected="false" tabindex="-1" value="workspaces">Workspaces</button>
+            <button type="button" role="tab" id="agents-tab" aria-controls="agents-panel" aria-selected="false" tabindex="-1" value="agents">Agents</button>
+            <button type="button" role="tab" id="projects-tab" aria-controls="projects-panel" aria-selected="false" tabindex="-1" value="projects">Project</button>
+            <button type="button" role="tab" id="workflow-tab" aria-controls="workflow-panel" aria-selected="false" tabindex="-1" value="workflow">Workflow</button>
+            <button type="button" role="tab" id="ai-tab" aria-controls="ai-panel" aria-selected="false" tabindex="-1" value="ai">AI Defaults</button>
+      </div>
+            <section id="context-panel" class="dapp-tab-panel panel-body" role="tabpanel" aria-labelledby="context-tab" tabindex="0" data-app-tab-panel="context" data-initial-content="true" hidden inert>
+              <p id="context-empty">Select a project to view its context documents.</p>
+              <div id="context-documents" hidden>
+                <p id="context-mode" hidden></p>
+                <label for="context-document">Context document</label>
+                <select id="context-document"></select>
+                <button type="button" id="context-new">New document</button>
+                <form id="context-form" hidden>
+                  <fieldset>
+                    <label for="context-name">Document name</label>
+                    <input type="text" id="context-name" autocomplete="off" required>
+                    <label for="context-content">Markdown</label>
+                    <textarea id="context-content" rows="14" spellcheck="false"></textarea>
+                    <div class="project-actions"><button type="submit" id="context-save">Save document</button></div>
+                  </fieldset>
+                </form>
+                <p id="context-conflict" hidden></p>
+                <div id="context-message" aria-live="polite"></div>
+                <button type="button" id="context-retry" hidden>Retry loading documents</button>
+              </div>
+            </section>
+            <section id="backlog-panel" class="dapp-tab-panel panel-body" role="tabpanel" aria-labelledby="backlog-tab" tabindex="0" data-app-tab-panel="backlog" data-initial-content="true" hidden inert>
+
+              <p id="backlog-mode">Select a project to view its backlog.</p>
+              <div id="backlog-content" hidden>
+                <div class="project-actions"><button type="button" id="backlog-new">New entry</button>
+                  <button type="button" id="backlog-reload">Reload backlog</button></div>
+                <div id="backlog-grid"></div>
+                <form id="backlog-form" hidden>
+                  <label id="backlog-history-label">Revision history <select id="backlog-history"></select></label>
+                  <fieldset>
+                    <label>Backlog ID <input name="id" placeholder="Automatic or BL-010" autocomplete="off"></label>
+                    <label>Category <input name="category" required></label>
+                    <label>Title <input name="title" required></label>
+                    <label>Description <textarea name="description" rows="4"></textarea></label>
+                    <label>Origin <textarea name="origin" rows="2"></textarea></label>
+                    <label>Priority <select name="priority"><option value="low">Low</option><option value="normal" selected>Normal</option><option value="high">High</option></select></label>
+                    <label>Status <select name="status"><option value="open">Open</option><option value="deferred">Deferred</option><option value="done">Done</option></select></label>
+                    <label>Roadmap assignment <select name="assignment"></select></label>
+                    <button type="submit">Save entry</button>
+                  </fieldset>
+                </form>
+                <section id="backlog-transfer" hidden>
+                  <h3>Transfer entries to a Concept checkpoint</h3>
+                  <form>
+                    <label>Backlog entries <select name="entries" multiple required></select></label>
+                    <label>Target milestone <select name="milestone" required></select></label>
+                    <label>Checkpoint number <input type="number" name="number" min="1" max="${maxRoadmapNumber}" step="1" required></label>
+                    <label>Checkpoint title <input name="title" required></label>
+                    <button type="submit">Create Concept from selected entries now</button>
+                  </form>
+                </section>
+              </div>
+              <p id="backlog-message" role="status"></p>
+            </section>
+            <section id="workspaces-panel" class="dapp-tab-panel panel-body" role="tabpanel" aria-labelledby="workspaces-tab" tabindex="0" data-app-tab-panel="workspaces" data-initial-content="true" hidden inert>
+              <h2 id="workspace-heading">Select a project to view its workspaces.</h2>
+              <p id="workspace-mode" hidden></p>
+              <div id="workspace-controls" hidden>
+                <label for="workspace-select">Workspace</label>
+                <select id="workspace-select"></select>
+                <div class="project-actions">
+                  <button type="button" id="workspace-new">New workspace</button>
+                  <button type="button" id="workspace-remove" hidden>Remove workspace</button>
+                </div>
+                <form id="workspace-form" hidden>
+                  <fieldset>
+                    <label for="workspace-name">Workspace name</label>
+                    <input id="workspace-name" required>
+                    <label for="workspace-agent">Agent</label>
+                    <select id="workspace-agent" required></select>
+                    <label for="workspace-directory">Working directory</label>
+                    <input id="workspace-directory" required>
+                    <label for="workspace-repository">Local repository path</label>
+                    <input id="workspace-repository" aria-describedby="workspace-git-help">
+                    <label for="workspace-branch">Local main branch</label>
+                    <input id="workspace-branch">
+                    <label for="workspace-primary">Primary workspace</label>
+                    <input id="workspace-primary" type="checkbox">
+                    <label for="workspace-code-profile">CODE execution profile</label>
+                    <select id="workspace-code-profile">
+                      <option value="restricted">Restricted</option>
+                      <option value="isolated-tests">Isolated tests (automated stage unavailable)</option>
+                      <option value="development">Development (private build and tests)</option>
+                      <option value="development-db">Development with authorized test database</option>
+                    </select>
+                    <p>Milestone REVIEW and VALIDATE run with restricted permissions.</p>
+                    <p id="workspace-administrative-status" role="status" hidden></p>
+                    <p id="workspace-git-help">Use absolute, canonical paths on the assigned agent. The repository is optional and must be a Git checkout directly inside the working directory. Development also requires a primary workspace and a main branch. Administrative test operations require an opted-in host and explicit workspace authorization. Their supported operation is a temporary PostgreSQL database.</p>
+                    <div class="project-actions">
+                      <button type="submit" id="workspace-save">Save workspace</button>
+
+                    </div>
+                  </fieldset>
+                </form>
+              </div>
+              <div id="workspace-message" aria-live="polite"></div>
+              <button type="button" id="workspace-retry" hidden>Retry loading workspaces</button>
+            </section>
+            <section id="agents-panel" class="dapp-tab-panel panel-body" role="tabpanel" aria-labelledby="agents-tab" tabindex="0" data-app-tab-panel="agents" data-initial-content="true" hidden inert>
+              <button type="button" id="agent-new">New agent</button>
+              <form id="agent-form" hidden>
+                <fieldset>
+                  <label for="agent-name">Agent name</label>
+                  <input id="agent-name" maxlength="200" required>
+                  <label for="agent-hostname">Hostname</label>
+                  <input id="agent-hostname" maxlength="253" spellcheck="false" autocapitalize="none" required>
+                  <div class="project-actions">
+                    <button type="submit">Create agent</button>
+                  </div>
+                </fieldset>
+              </form>
+              <p id="agent-create-message" aria-live="polite"></p>
+              <dialog id="agent-provisioning" aria-labelledby="agent-provisioning-title">
+                <h2 id="agent-provisioning-title">Install the agent</h2>
+                <p>Save the token securely before closing this window. It is shown only once.</p>
+                <dl>
+                  <dt>Agent UUID</dt><dd><code id="agent-created-id"></code></dd>
+                  <dt>Agent token</dt><dd><code id="agent-created-token"></code></dd>
+                </dl>
+                <p id="agent-replace" hidden>Replace the token securely on the host. Keep the UUID and spool directory. Restart the agent after checking running work.</p>
+                <ol id="agent-install">
+                  <li>Download the <a href="/downloads/${archive}">Linux amd64 agent archive</a> and its
+                    <a href="/downloads/${archive}.sha256">SHA-256 checksum</a> to the target host over trusted HTTPS.</li>
+                  <li>Verify the archive with <code>sha256sum --strict -c ${archive}.sha256</code> and extract it.</li>
+                  <li>Run <code>./install-agent.sh</code> as root with the intended workspace names.
+                    Enter this site's HTTPS origin, the UUID and the token on the private console.
+                    Use <code>--ca-file</code> for a verified private CA or <code>--input-file</code> for a root-only input file.</li>
+                  <li>Check for <strong>Online</strong> in Agents after the first heartbeat.</li>
+                </ol>
+                <p>If you lose the token, rotate it in Agents.</p>
+                <form method="dialog"><button type="submit" autofocus>Done</button></form>
+              </dialog>
+              <p id="agents-message" aria-live="polite"></p>
+              <div id="agents-table" class="host-grid" hidden></div>
+            </section>
             <section id="projects-panel" class="dapp-tab-panel panel-body" role="tabpanel" aria-labelledby="projects-tab" tabindex="0" data-app-tab-panel="projects" data-initial-content="true" hidden inert>
-              <h2 id="project-heading">Projects</h2>
+            <button type="button" id="new-project" disabled>New project</button>
+            <div id="project-archive">
+
+              <label class="project-archive-label" for="archived-project">Select archived project</label>
+              <select id="archived-project" disabled><option value="">Loading…</option></select>
+            </div>
               <p id="project-empty">Select a project or create one.</p>
               <div id="project-message" aria-live="polite"></div>
               <button type="button" id="project-import-open">Import project…</button>
@@ -271,6 +301,33 @@ export function uiPage(name: string, version: string, database: Status, migratio
                 </fieldset>
               </form>
 
+              <form id="environment-form" class="field-rows" hidden>
+                <p id="environment-roles"></p>
+                <label for="environment-project">TestEnvironment (optional)</label>
+                <select id="environment-project"></select>
+                <div class="project-actions">
+                  <button type="submit" id="environment-save" disabled>Save TestEnvironment</button>
+                </div>
+              </form>
+
+              <section id="project-versions" hidden><h3>Product versions</h3>
+              <button type="button" id="product-version-new">New product version</button>
+              <form id="product-version-form" hidden>
+                <label for="version-name">Version name</label>
+                <input id="version-name" required>
+                <button type="submit">Create product version now</button>
+                <button type="button" id="product-version-cancel">Cancel</button>
+              </form>
+              <div id="product-version-message" aria-live="polite"></div>
+              <section id="product-release" aria-label="Product release" hidden>
+                <div id="product-release-status" aria-live="polite"></div>
+                <div id="product-release-error" role="alert" class="dialog-error"></div>
+                <button type="button" id="product-release-action" hidden></button>
+                <section id="product-release-notes" data-detail="Release notes" hidden>
+                  <pre></pre>
+                </section>
+              </section>
+              </section>
               <dialog id="project-import-dialog" aria-labelledby="project-import-heading">
                 <h3 id="project-import-heading">Import project</h3>
                 <form id="project-import-form">
@@ -295,74 +352,109 @@ export function uiPage(name: string, version: string, database: Status, migratio
                 </form>
               </dialog>
             </section>
-            <section id="context-panel" class="dapp-tab-panel panel-body" role="tabpanel" aria-labelledby="context-tab" tabindex="0" data-app-tab-panel="context" data-initial-content="true" hidden inert>
-              <p id="context-empty">Select a project to view its context documents.</p>
-              <div id="context-documents" hidden>
-                <p id="context-mode" hidden></p>
-                <label for="context-document">Context document</label>
-                <select id="context-document"></select>
-                <button type="button" id="context-new">New document</button>
-                <form id="context-form" hidden>
+      <section id="workflow-panel" class="panel-body" role="tabpanel" aria-labelledby="workflow-tab" hidden inert>
+        <p id="workflow-empty">Select a project to configure its workflow.</p>
+        <div id="workflow-settings" hidden>
+        <p>Set Auto on the milestone’s Development tab. Acceptance always requires your decision.</p>
+            <div id="workflow-error" role="alert"></div>
+            <div id="workflow-feedback" role="status"></div>
+            <section id="token-budget" data-detail="Token usage and targets" hidden>
+              <p>Optional targets highlight reported usage for comparison. Jobs continue when a target is reached or token measurements are incomplete. Leave a field empty to clear its target.</p>
+              <button type="button" id="usage-refresh">Refresh statistics</button>
+              <button type="button" id="usage-export" disabled>Export JSON</button>
+              <div id="usage-message" role="status"></div>
+              <div id="usage-data"></div>
+            </section>
+            <div id="weekly-protection" hidden>
+              <label for="weekly-source">Weekly quota protection</label>
+              <select id="weekly-source" disabled></select>
+              <div id="weekly-status" role="status"></div>
+            </div>
+            <button type="button" id="workflow-save-settings" disabled>Save quota source</button>
+        </div>
+      </section>
+      <section id="ai-panel" class="panel-body" role="tabpanel" aria-labelledby="ai-tab" hidden inert>
+        <div>
+            <p id="defaults-message" role="status"></p>
+                <button type="button" id="project-ai-open" hidden>Reload AI defaults</button>
+                <form id="project-ai-form" hidden>
                   <fieldset>
-                    <label for="context-name">Document name</label>
-                    <input type="text" id="context-name" autocomplete="off" required>
-                    <label for="context-content">Markdown</label>
-                    <textarea id="context-content" rows="14" spellcheck="false"></textarea>
-                    <div class="project-actions"><button type="submit" id="context-save">Save document</button></div>
+                    <div class="ai-scroll">
+                      <table id="ai-profiles" aria-label="Project defaults for all workspaces">
+                        <thead><tr><th>Parameter</th><th scope="col">CODE</th><th scope="col">REVIEW</th></tr></thead>
+                        <tbody>${[
+                          ['Executor / provider','ai-route',''], ['Model','ai-model',''], ['Reasoning','ai-effort',effortOptions],
+                        ].map(([label, key, options]) => `<tr><th scope="row">${label}</th>${['CODE','REVIEW'].map(role => {
+                          const attributes = `aria-label="${role} ${label.toLowerCase()}" id="${role === 'CODE' ? 'project' : 'review'}-${key}"`;
+                          return `<td><select ${attributes}>${options}</select></td>`;
+                        }).join('')}</tr>`).join('')}</tbody>
+                      </table>
+                    </div>
+                    <p>Each milestone job starts a new session.</p>
+                    <p id="project-ai-source"></p>
+                    <p id="review-ai-source"></p>
+                    <button type="submit" formnovalidate>Save AI defaults</button>
+                    <p id="project-ai-save-state" aria-live="polite"></p>
+
+                    <section id="provider-policy" hidden></section>
                   </fieldset>
                 </form>
-                <p id="context-conflict" hidden></p>
-                <div id="context-message" aria-live="polite"></div>
-                <button type="button" id="context-retry" hidden>Retry loading documents</button>
+        </div>
+      </section>
+    </dialog>
+    <main class="dapp-workspace">
+      <section id="dashboard" class="panel-body" aria-labelledby="dashboard-heading" hidden>
+        <h2 id="dashboard-heading">Project dashboard</h2>
+        <p id="dashboard-message" role="status"></p>
+        <h3>Active projects</h3><div id="dashboard-projects"></div>
+        <section id="dashboard-archive"><h3>Archived projects</h3><ul></ul></section>
+      </section>
+      <div class="dapp-workspace__content">
+        <section id="installation" class="panel-body">
+          <div class="project-controls" hidden>
+            <label for="active-project">Active projects</label>
+            <select id="active-project" disabled><option value="">Loading…</option></select>
+            <div id="project-roles" hidden></div>
+          </div>
+          <div id="roadmap-progress">Personal acceptance ·
+                <span id="progress-count" aria-live="polite"></span>
               </div>
-            </section>
-            <section id="backlog-panel" class="dapp-tab-panel panel-body" role="tabpanel" aria-labelledby="backlog-tab" tabindex="0" data-app-tab-panel="backlog" data-initial-content="true" hidden inert>
-              <h2>Project backlog</h2>
-              <p id="backlog-mode">Select a project to view its backlog.</p>
-              <div id="backlog-content" hidden>
-                <div class="project-actions"><button type="button" id="backlog-new">New entry</button>
-                  <button type="button" id="backlog-reload">Reload backlog</button></div>
-                <div id="backlog-grid"></div>
-                <form id="backlog-form" hidden>
-                  <label id="backlog-history-label">Revision history <select id="backlog-history"></select></label>
-                  <fieldset>
-                    <label>Backlog ID <input name="id" placeholder="Automatic or BL-010" autocomplete="off"></label>
-                    <label>Category <input name="category" required></label>
-                    <label>Title <input name="title" required></label>
-                    <label>Description <textarea name="description" rows="4"></textarea></label>
-                    <label>Origin <textarea name="origin" rows="2"></textarea></label>
-                    <label>Priority <select name="priority"><option value="low">Low</option><option value="normal" selected>Normal</option><option value="high">High</option></select></label>
-                    <label>Status <select name="status"><option value="open">Open</option><option value="deferred">Deferred</option><option value="done">Done</option></select></label>
-                    <label>Roadmap assignment <select name="assignment"></select></label>
-                    <button type="submit">Save entry</button>
-                  </fieldset>
-                </form>
-                <details id="backlog-transfer" hidden>
-                  <summary>Transfer entries to a Concept checkpoint</summary>
-                  <form>
-                    <label>Backlog entries <select name="entries" multiple required></select></label>
-                    <label>Target milestone <select name="milestone" required></select></label>
-                    <label>Checkpoint number <input type="number" name="number" min="1" max="${maxRoadmapNumber}" step="1" required></label>
-                    <label>Checkpoint title <input name="title" required></label>
-                    <button type="submit">Create Concept from selected entries</button>
-                  </form>
-                </details>
-              </div>
-              <p id="backlog-message" role="status"></p>
-            </section>
-            <section id="roadmap-panel" class="dapp-tab-panel panel-body" role="tabpanel" aria-labelledby="roadmap-tab" tabindex="0" data-app-tab-panel="roadmap" data-initial-content="true" hidden inert>
+          <nav id="roadmap-sidebar" aria-labelledby="roadmap-tree-label" hidden>
+            <h2 id="roadmap-tree-label">Roadmap</h2>
+            <div class="project-controls" id="version-controls">
+              <label for="roadmap-version">Product version</label>
+              <select id="roadmap-version"></select>
+              <label for="roadmap-view">View</label>
+              <select id="roadmap-view" disabled>
+                <option value="all">All functions</option>
+                <option value="changes">Changes only</option>
+              </select>
+            </div>
+            <div id="roadmap-tree-message" aria-live="polite"></div>
+            <button type="button" id="roadmap-retry" hidden>Retry loading roadmap</button>
+            <ul id="roadmap-tree"></ul>
+          </nav>
+        </section>
+        <section id="details">
+          <div id="detail-content">
+            <section id="roadmap-panel" class="panel-body" aria-label="Roadmap" tabindex="0">
               <div id="roadmap-message" aria-live="polite"></div>
               <div id="roadmap-content">
               <h2 id="roadmap-heading">Select a project to view its roadmap.</h2>
+              <div id="roadmap-tools" class="project-actions" hidden>
+                <button type="button" id="planning-review-open" disabled>Planning review…</button>
+                <button type="button" id="milestone-new">New milestone</button>
+              </div>
               <p id="roadmap-metadata"><span id="roadmap-revision-label"></span><span id="checkpoint-refresh-message" aria-live="polite"></span></p>
               <p id="roadmap-mode" hidden></p>
               <form id="roadmap-form" novalidate hidden>
                 <div class="roadmap-tabs" role="tablist" aria-label="Roadmap item">
+                  <button type="button" role="tab" id="development-tab" aria-controls="development-panel" aria-selected="false" tabindex="-1" hidden>Development</button>
                   <button type="button" role="tab" id="definition-tab" aria-controls="definition-panel" aria-selected="true">Details</button>
                   <button type="button" role="tab" id="jobs-tab" aria-controls="jobs-panel" aria-selected="false" tabindex="-1" hidden>Jobs</button>
-                  <button type="button" role="tab" id="review-tab" aria-controls="review-panel" aria-selected="false" tabindex="-1" hidden>Review</button>
                   <button type="button" role="tab" id="history-tab" aria-controls="history-panel" aria-selected="false" tabindex="-1" hidden>History</button>
                 </div>
+                <section id="development-panel" role="tabpanel" aria-labelledby="development-tab" tabindex="0" hidden></section>
                 <fieldset id="definition-panel" role="tabpanel" aria-labelledby="definition-tab" tabindex="0">
                   <label for="roadmap-number">Number</label>
                   <input type="number" id="roadmap-number" required min="1" max="${maxRoadmapNumber}" step="1" aria-describedby="roadmap-number-hint">
@@ -371,59 +463,25 @@ export function uiPage(name: string, version: string, database: Status, migratio
                   <input type="text" id="roadmap-title" required>
                   <div id="milestone-fields">
                     <label for="milestone-description">Description</label>
-                    <textarea id="milestone-description" rows="4" spellcheck="false"></textarea>
+                    <small id="milestone-description-hint">Describe the shared technical approach, architecture and constraints for all checkpoints. Specify required access when starting the milestone.</small>
+                    <textarea id="milestone-description" rows="4" spellcheck="false" aria-describedby="milestone-description-hint"></textarea>
                   </div>
                   <div id="checkpoint-fields" hidden>
-                    <label hidden><input type="checkbox" id="auto-release"> AutoRelease</label>
                   <label id="checkpoint-product-version-label" for="checkpoint-product-version" hidden>Target product version
                     <select id="checkpoint-product-version"></select>
                   </label></div>
-                  <section id="checkpoint-fixes" aria-label="Fixes findings" hidden></section>
-                  <details id="checkpoint-planning" hidden>
-                    <summary>Development plan</summary>
-                    <p id="checkpoint-plan-state" role="status"></p>
-                    <div id="checkpoint-plan-assistant" hidden>
-                      <button type="button" id="checkpoint-plan-request">Request AI proposal</button>
-                      <button type="button" id="checkpoint-plan-load" hidden>Use proposal in editor</button>
-                      <button type="button" id="checkpoint-plan-reset" hidden>Discard unsaved changes</button>
-                      <p id="checkpoint-plan-proposal-state" role="status"></p>
-                    </div>
-                    <section id="checkpoint-plan-progress" hidden aria-label="Development progress"></section>
-                    <h3>Work packages</h3>
-                    <div id="work-package-rows"></div>
-                    <button type="button" id="work-package-add">Add work package</button>
-                    <h3>Original core test plan</h3>
-                    <div id="core-test-rows"></div>
-                    <button type="button" id="core-test-add">Add core test</button>
-                    <button type="button" id="checkpoint-plan-save">Save plan</button>
-                    <button type="button" id="checkpoint-plan-remove">Remove draft plan</button>
-                    <p id="checkpoint-plan-save-state" aria-live="polite" tabindex="-1"></p>
-                  </details>
-                  <section id="checkpoint-acceptance" hidden>
-                    <div id="acceptance-status" aria-live="polite"></div>
-                    <div id="acceptance-error" role="alert" class="dialog-error"></div>
-                    <div id="acceptance-test" hidden>
-                      <h3>Practical test</h3>
-                      <div id="acceptance-instructions" class="definition-markdown"></div>
-                      <label for="acceptance-note">Acceptance note (optional)</label>
-                      <textarea id="acceptance-note" rows="2"></textarea>
-                    </div>
-                  </section>
                 </fieldset>
 
                 <section id="jobs-panel" role="tabpanel" aria-labelledby="jobs-tab" tabindex="0" hidden>
                   <div class="job-toolbar">
-                    <button type="button" id="job-new" hidden>New job…</button>
+                    <button type="button" id="job-new" hidden>New HELPER…</button>
                     <span id="helper-message" aria-live="polite"></span>
                     <span id="helper-stream-error" class="dialog-error" role="alert"></span>
                   </div>
-                  <dialog id="job-dialog" aria-label="New job">
+                  <dialog id="job-dialog" aria-label="New HELPER">
+                    <h3>New HELPER</h3>
                     <fieldset id="helper-fields" hidden>
                       <legend id="job-form-legend">HELPER</legend>
-                      <div id="job-create-type" hidden>
-                        <label for="job-create-kind">Create job</label>
-                        <select id="job-create-kind"><option>HELPER</option><option>CODE</option><option>REVIEW</option></select>
-                      </div>
                       <label for="helper-kind">Executor</label>
                       <select id="helper-kind">
                         <option value="shell">Shell</option><option value="codex">Codex</option>
@@ -444,38 +502,9 @@ export function uiPage(name: string, version: string, database: Status, migratio
                         <select id="helper-reasoning-input">
                           ${effortOptions}
                         </select>
-                        <div id="profile-actions" hidden>
-                          <label for="job-strategy">Prompt strategy</label>
-                          <select id="job-strategy">${strategyOptions}</select>
-                          <p id="session-mode-setting" hidden></p>
-                          <button type="button" id="job-save-profile"></button>
-                          <button type="button" id="job-save-checkpoint" hidden>Save for this checkpoint revision</button>
-                        </div>
                         <label for="helper-context-input">Project context (optional)</label>
                         <select id="helper-context-input" multiple size="3" aria-describedby="helper-context-note"></select>
                         <p id="helper-context-note">Select only documents free of secrets or credentials.</p>
-                      </div>
-                      <div id="code-session-settings" hidden>
-                        <label for="code-session-choice">Session for this job</label>
-                        <select id="code-session-choice">
-                          <option value="">Latest eligible session</option>
-                          <option value="new">New session</option>
-                        </select>
-                      </div>
-                      <div id="package-correction" hidden>
-                        <label for="package-attempt">Work package to correct</label>
-                        <select id="package-attempt"></select>
-                        <p id="package-suffix"></p>
-                        <label for="package-finding">Finding</label>
-                        <textarea id="package-finding" rows="2" maxlength="1500"></textarea>
-                        <label for="package-evidence">Observed evidence</label>
-                        <textarea id="package-evidence" rows="2" maxlength="1500"></textarea>
-                        <label for="package-scope">Affected scope within the released package</label>
-                        <textarea id="package-scope" rows="2" maxlength="1500"></textarea>
-                        <label for="package-review">Source REVIEW with a reproduced regression (optional)</label>
-                        <select id="package-review"></select>
-                        <label for="package-recovery">Operator-verified recovery candidate (optional)</label>
-                        <input id="package-recovery" maxlength="129" placeholder="head:tree" spellcheck="false">
                       </div>
                       <label id="helper-prompt-label" for="helper-prompt">Shell script</label>
                       <textarea id="helper-prompt" rows="4" maxlength="${promptBytes}" spellcheck="false" aria-describedby="helper-prompt-size"></textarea>
@@ -499,18 +528,15 @@ export function uiPage(name: string, version: string, database: Status, migratio
                         <button type="button" role="tab" id="job-result-tab" aria-controls="helper-summary" aria-selected="true">Result</button>
                         <button type="button" role="tab" id="job-output-tab" aria-controls="job-output" aria-selected="false" tabindex="-1">Output</button>
                         <button type="button" role="tab" id="job-details-tab" aria-label="Job details" aria-controls="job-details" aria-selected="false" tabindex="-1">Details</button>
-                        <button type="button" role="tab" id="job-actions-tab" aria-controls="job-actions" aria-selected="false" tabindex="-1">Actions</button>
+
                       </div>
+                      <span><button type="button" id="helper-cancel" hidden>Cancel HELPER</button></span>
                       <span id="helper-status"><span aria-hidden="true" hidden></span> <span></span></span>
                     </div>
-                    <pre id="helper-summary" class="job-output" role="tabpanel" aria-labelledby="job-result-tab" tabindex="0"></pre>
+                    <div id="helper-cancel-error" class="dialog-error" role="alert"></div>
+                    <button type="button" id="helper-cancel-dismiss" hidden>Dismiss cancellation error</button>
+                    <div id="helper-summary" class="job-output" role="tabpanel" aria-labelledby="job-result-tab" tabindex="0"></div>
                     <pre id="job-output" class="job-output" role="tabpanel" aria-labelledby="job-output-tab" tabindex="0" hidden></pre>
-                    <div id="job-actions" role="tabpanel" aria-labelledby="job-actions-tab" tabindex="0" hidden>
-                      <p id="job-no-actions">No actions available.</p>
-                      <button type="button" id="helper-cancel" hidden>Cancel HELPER</button>
-                      <div id="helper-cancel-error" class="dialog-error" role="alert"></div>
-                      <button type="button" id="helper-cancel-dismiss" hidden>Dismiss cancellation error</button>
-                    </div>
                     <div id="job-details" role="tabpanel" aria-labelledby="job-details-tab" tabindex="0" hidden>
                       <dl>
                         <dt>Job ID</dt><dd id="helper-job-id-line"><code id="helper-job-id"></code>
@@ -558,57 +584,22 @@ export function uiPage(name: string, version: string, database: Status, migratio
                     </div>
                   </section>
                 </section>
-                <fieldset id="review-panel" role="tabpanel" aria-labelledby="review-tab" tabindex="0" hidden>
-                  <p id="review-policy"></p>
-                  <select id="review-job" aria-label="Review job" hidden></select>
-                  <div id="criterion-error" role="alert"></div>
-                  <section id="review-evidence" aria-label="Review evidence" hidden></section>
-                  <section id="criterion-decisions" aria-labelledby="criterion-heading" hidden>
-                    <h4 id="criterion-heading">Current acceptance</h4>
-                    <div id="criterion-status" aria-live="polite"></div>
-                    <div id="criterion-rows"></div>
-                  </section>
-                  <details id="review-technical">
-                    <summary>Candidate &amp; technical details</summary>
-                    <div id="review-identity"></div>
-                    <div id="review-base"></div>
-                    <div id="review-candidate" aria-live="polite" hidden></div>
-                  </details>
-                  <details id="review-instructions"><summary>Review instructions</summary></details>
-                </fieldset>
                 <div id="history-panel" role="tabpanel" aria-labelledby="history-tab" tabindex="0" hidden>
                   <label for="history-revision">Definition</label>
                   <select id="history-revision"></select>
                   <button type="button" id="history-open">Open definition</button>
                   <div id="history-message" aria-live="polite"></div>
+                  <details id="history-receipt"></details>
                 </div>
                 <div class="project-actions" id="roadmap-actions" aria-labelledby="actions-heading" role="group" hidden>
                   <h3 id="actions-heading">Aktionen</h3>
-                  <button type="button" id="checkpoint-accept" hidden>Accept</button>
                   <button type="button" id="history-current" hidden>Back to view definition</button>
                   <button type="button" id="checkpoint-version-new" hidden></button>
-                  <button type="button" id="checkpoint-reactivate" hidden>Reactivate as concept</button>
                   <button type="button" id="roadmap-move" hidden>Move to project…</button>
-                  <button type="button" id="checkpoint-release" title="With automatic starts enabled, verified Git preparation starts CODE. Successful CODE triggers independent REVIEW. All criteria passing can trigger acceptance." hidden>Release for development</button>
-                  <button type="button" id="checkpoint-discard" hidden>Discard revision…</button>
-                  <button type="button" id="checkpoint-set-aside" hidden>Set aside to Planned…</button>
-                  <button type="button" id="checkpoint-resume" hidden>Confirm Git recheck…</button>
                   <button type="submit" form="roadmap-form" id="roadmap-save">Save changes</button>
                   <button type="button" id="checkpoint-new" hidden>New checkpoint</button>
                 </div>
               </form>
-              <dialog id="development-preview-dialog" aria-labelledby="development-preview-title">
-                <h3 id="development-preview-title">Approve development release</h3>
-                <label for="development-base">Full commit hash of the base on the configured main branch</label>
-                <input id="development-base" type="text" size="64" maxlength="64" spellcheck="false" autocomplete="off">
-                <button type="button" id="development-load-preview">Load release preview</button>
-                <div id="development-preview-error" role="alert"></div>
-                <pre id="development-preview" tabindex="0" hidden></pre>
-                <div class="project-actions">
-                  <button type="button" id="development-confirm" disabled>Approve plan and release</button>
-                  <button type="button" id="development-cancel">Cancel</button>
-                </div>
-              </dialog>
               <dialog id="planning-review-dialog" aria-labelledby="planning-review-heading">
                 <h3 id="planning-review-heading">Roadmap planning review</h3>
                 <form id="planning-review-form">
@@ -659,155 +650,7 @@ export function uiPage(name: string, version: string, database: Status, migratio
                   </div>
                 </form>
               </dialog>
-              <dialog id="acceptance-dialog" aria-labelledby="acceptance-question">
-                <p id="acceptance-question">No current candidate check is available. The technical check will be performed during acceptance. Continue?</p>
-                <div id="acceptance-progress" aria-live="polite"></div>
-                <div class="project-actions">
-                  <button type="button" id="acceptance-cancel" autofocus>Cancel</button>
-                  <button type="button" id="acceptance-continue" disabled>Continue</button>
-                </div>
-              </dialog>
-              <dialog id="revision-restart-dialog" aria-labelledby="revision-restart-heading">
-                <form id="revision-restart-form">
-                  <h3 id="revision-restart-heading"></h3>
-                  <p>The existing worktree and branch will be removed, including committed and uncommitted changes. The definition and job history will remain available.</p>
-                  <label for="revision-discard-reason">Discard reason (optional)</label>
-                  <textarea id="revision-discard-reason" rows="2"></textarea>
-                  <fieldset id="revision-new-definition"><legend>New definition</legend></fieldset>
-                  <div id="revision-restart-message" role="alert" class="dialog-error"></div>
-                  <div class="project-actions">
-                    <button type="button" id="revision-restart-cancel">Cancel</button>
-                    <button type="submit" id="revision-restart-confirm">Discard and start new revision</button>
-                  </div>
-                </form>
-              </dialog>
-              <div id="checkpoint-git-status" aria-live="polite" hidden></div>
               </div>
-            </section>
-            <section id="workspaces-panel" class="dapp-tab-panel panel-body" role="tabpanel" aria-labelledby="workspaces-tab" tabindex="0" data-app-tab-panel="workspaces" data-initial-content="true" hidden inert>
-              <h2 id="workspace-heading">Select a project to view its workspaces.</h2>
-              <p id="workspace-mode" hidden></p>
-              <div id="workspace-controls" hidden>
-                <label for="workspace-select">Workspace</label>
-                <select id="workspace-select"></select>
-                <button type="button" id="workspace-new">New workspace</button>
-                <form id="workspace-form" hidden>
-                  <fieldset>
-                    <label for="workspace-name">Workspace name</label>
-                    <input id="workspace-name" required>
-                    <label for="workspace-agent">Agent</label>
-                    <select id="workspace-agent" required></select>
-                    <label for="workspace-directory">Working directory</label>
-                    <input id="workspace-directory" required>
-                    <label for="workspace-repository">Local repository path</label>
-                    <input id="workspace-repository" aria-describedby="workspace-git-help">
-                    <label for="workspace-branch">Local main branch</label>
-                    <input id="workspace-branch">
-                    <label><input id="workspace-primary" type="checkbox"> Primary workspace</label>
-                    <label for="workspace-code-profile">CODE execution profile</label>
-                    <select id="workspace-code-profile">
-                      <option value="restricted">Restricted</option>
-                      <option value="isolated-tests">Isolated tests (automated stage unavailable)</option>
-                      <option value="development">Development (private build and tests)</option>
-                      <option value="development-db">Development with authorized test database</option>
-                    </select>
-                    <label for="workspace-review-profile">REVIEW execution profile</label>
-                    <select id="workspace-review-profile">
-                      <option value="restricted">Private candidate copy and tests</option>
-                      <option value="isolated-tests">Private copy and tests plus separate test plan</option>
-                      <option value="development-review">Development REVIEW (private builds and optional test service)</option>
-                      <option value="administrative-review">Administrative REVIEW (authorized test database)</option>
-                    </select>
-                    <p id="workspace-administrative-status" role="status" hidden></p>
-                    <p id="workspace-git-help">Use absolute, canonical paths on the assigned agent. The repository is optional and must be a Git checkout directly inside the working directory. Development also requires a primary workspace and a main branch. Administrative test operations require an opted-in host and explicit workspace authorization. Their supported operation is a temporary PostgreSQL database.</p>
-                    <div class="project-actions">
-                      <button type="submit" id="workspace-save">Save workspace</button>
-                      <button type="button" id="workspace-remove">Remove workspace</button>
-                    </div>
-                  </fieldset>
-                </form>
-                <button type="button" id="project-ai-open" hidden>Project AI defaults</button>
-                <form id="project-ai-form" hidden>
-                  <fieldset>
-                    <legend>Project defaults for all workspaces</legend>
-                    <label for="project-ai-type">Job type</label>
-                    <select id="project-ai-type"><option>CODE</option><option>REVIEW</option></select>
-                    <label for="project-ai-route">Executor / provider</label>
-                    <select id="project-ai-route"></select>
-                    <label for="project-ai-model">Requested model</label>
-                    <select id="project-ai-model"></select>
-                    <p id="project-ai-source"></p>
-                    <label for="project-ai-effort">Reasoning effort</label>
-                    <select id="project-ai-effort">${effortOptions}</select>
-                    <label for="project-ai-strategy">Prompt strategy</label>
-                    <select id="project-ai-strategy">${strategyOptions}</select>
-                    <div id="project-session-settings" hidden>
-                      <label for="project-session-mode">Session lifetime</label>
-                      <select id="project-session-mode"><option value="job">New session per job</option><option value="checkpoint">Per checkpoint revision</option><option value="milestone">Per milestone</option><option value="product_version">Per product version</option><option value="project">Per project</option></select>
-                      <label><input id="project-session-reset" type="checkbox"> Reset context on save</label>
-                    </div>
-                    <button type="submit" formnovalidate>Save project defaults</button>
-                    <p id="project-ai-save-state" aria-live="polite"></p>
-                    <details id="provider-policy" hidden></details>
-                    <div id="project-escalation-settings" hidden>
-                      <h3>Automatic CODE model escalation</h3>
-                      <label><input id="project-escalation-enabled" type="checkbox"> Enable model escalation</label>
-                      <label for="project-escalation-retry">Automatic retry number</label>
-                      <input id="project-escalation-retry" type="number" min="1" step="1" value="3">
-                      <p id="project-escalation-limit"></p>
-                      <label for="project-escalation-model">Escalation model</label>
-                      <select id="project-escalation-model"></select>
-                      <label for="project-escalation-effort">Escalation reasoning effort</label>
-                      <select id="project-escalation-effort"></select>
-                      <button type="button" id="project-escalation-save">Save model escalation</button>
-                      <p id="project-escalation-state" aria-live="polite"></p>
-                    </div>
-                  </fieldset>
-                </form>
-              </div>
-              <div id="workspace-message" aria-live="polite"></div>
-              <button type="button" id="workspace-retry" hidden>Retry loading workspaces</button>
-            </section>
-            <section id="agents-panel" class="dapp-tab-panel panel-body" role="tabpanel" aria-labelledby="agents-tab" tabindex="0" data-app-tab-panel="agents" data-initial-content="true" hidden inert>
-              <button type="button" id="agent-new">New agent</button>
-              <form id="agent-form" hidden>
-                <fieldset>
-                  <label for="agent-name">Agent name</label>
-                  <input id="agent-name" maxlength="200" required>
-                  <label for="agent-hostname">Hostname</label>
-                  <input id="agent-hostname" maxlength="253" spellcheck="false" autocapitalize="none" required>
-                  <div class="project-actions">
-                    <button type="submit">Create agent</button>
-                    <button type="button" id="agent-cancel">Cancel</button>
-                  </div>
-                </fieldset>
-              </form>
-              <p id="agent-create-message" aria-live="polite"></p>
-              <dialog id="agent-provisioning" aria-labelledby="agent-provisioning-title">
-                <h2 id="agent-provisioning-title">Install the agent</h2>
-                <p>Save the token securely before closing this window. It is shown only once.</p>
-                <dl>
-                  <dt>Agent UUID</dt><dd><code id="agent-created-id"></code></dd>
-                  <dt>Agent token</dt><dd><code id="agent-created-token"></code></dd>
-                </dl>
-                <p id="agent-replace" hidden>Replace the token securely on the host. Keep the UUID and spool directory. Restart the agent after checking running work.</p>
-                <ol id="agent-install">
-                  <li>Download the <a href="/downloads/${archive}">Linux amd64 agent archive</a> and its
-                    <a href="/downloads/${archive}.sha256">SHA-256 checksum</a> to the target host over trusted HTTPS.</li>
-                  <li>Verify the archive with <code>sha256sum --strict -c ${archive}.sha256</code> and extract it.</li>
-                  <li>Run <code>./install-agent.sh</code> as root with the intended workspace names.
-                    Enter this site's HTTPS origin, the UUID and the token on the private console.
-                    Use <code>--ca-file</code> for a verified private CA or <code>--input-file</code> for a root-only input file.</li>
-                  <li>Check for <strong>Online</strong> in Agents after the first heartbeat.</li>
-                </ol>
-                <p>If you lose the token, rotate it in Agents.</p>
-                <form method="dialog"><button type="submit" autofocus>Done</button></form>
-              </dialog>
-              <p id="agents-message" aria-live="polite"></p>
-              <table id="agents-table" hidden>
-                <thead><tr><th>Name</th><th>Host</th><th>Version</th><th>Connection</th><th>Heartbeat</th><th>Host health</th><th>Executors and Codex login</th><th>Execution readiness</th><th>Actions</th></tr></thead>
-                <tbody></tbody>
-              </table>
             </section>
           </div>
         </section>
@@ -819,10 +662,7 @@ export function uiPage(name: string, version: string, database: Status, migratio
         <span class="status-icon" data-severity="${severity}" data-dapp-status-icon aria-hidden="true"></span>
         <span class="dapp-statusbar__message" data-dapp-status-message>${statusSummary(migrations)}</span>
       </div>
-      <div id="codex-quota">
-        <select id="quota-source" aria-label="Codex quota source"><option value="">Select quota source</option></select>
-        <span id="quota-value" tabindex="0">Codex week: unknown</span>
-      </div>
+      <span id="quota-value" tabindex="0">Codex week: unknown</span>
       <button type="button" id="build-id" aria-label="Copy build ID"${build?.buildId ? '' : ' hidden'}${buildDetails ? ` title="${escapeHtml(buildDetails)}"` : ''}>${escapeHtml(build?.buildId ?? '')}</button>
       <span id="build-feedback" role="status"></span>
     </footer>

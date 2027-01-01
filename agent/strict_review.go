@@ -18,6 +18,7 @@ import (
 )
 
 const (
+	strictRecordSize      = 10240
 	strictWorkerPreflight = "worker-preflight-v2"
 	strictWorkerReady     = "worker-ready-v2"
 )
@@ -122,11 +123,27 @@ func strictExecuted(report *strictReviewReport, expected strictReviewBinding) bo
 	var receipt struct {
 		State   string
 		Binding strictReviewBinding
-		Stages  map[string]json.RawMessage
+		Stages  map[string]struct{ Exit *int }
 	}
-	return err == nil && json.Unmarshal(raw, &receipt) == nil &&
-		receipt.Binding == expected && receipt.Stages["strict-go"] != nil && receipt.Stages["strict-node"] != nil &&
-		(receipt.State == "pass" || receipt.State == "fail")
+	if err != nil || json.Unmarshal(raw, &receipt) != nil || receipt.Binding != expected {
+		return false
+	}
+	failed := false
+	for name, stage := range receipt.Stages {
+		if stage.Exit == nil {
+			return false
+		}
+		code := *stage.Exit
+		if receipt.State == "pass" && code != 0 {
+			return false
+		}
+		if (name == "strict-go" || name == "strict-node" || name == "offline-install") &&
+			code > 0 && code <= 255 && code != 124 && code != 125 {
+			failed = true
+		}
+	}
+	return receipt.State == "fail" && failed ||
+		receipt.State == "pass" && receipt.Stages["strict-go"].Exit != nil && receipt.Stages["strict-node"].Exit != nil
 }
 
 func (r *reviewCopy) strictBinding(job assignment, host, source string) strictReviewBinding {
@@ -161,23 +178,11 @@ func (r *reviewCopy) strictExchange(job assignment, cancelled func() bool, durat
 		}
 		return &strictReviewReport{State: "unavailable"}
 	}
-	ctx, stop := context.WithTimeout(context.Background(), duration)
+	if cancelled() {
+		return &strictReviewReport{State: "cancelled"}
+	}
+	ctx, stop := jobStepContext(duration, cancelled)
 	defer stop()
-	go func() {
-		tick := time.NewTicker(100 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			if cancelled() {
-				stop()
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-			}
-		}
-	}()
 	transfer := func() (*strictReviewReport, bool, error) {
 		dial := net.Dialer{Timeout: 5 * time.Second}
 		conn, err := dial.DialContext(ctx, "unix", path)
@@ -186,7 +191,7 @@ func (r *reviewCopy) strictExchange(job assignment, cancelled func() bool, durat
 			if probe && errors.Is(err, os.ErrPermission) {
 				report.Detail = "The agent cannot access the configured strict REVIEW socket. Check the service submit group."
 			}
-			return report, false, err
+			return report, true, err
 		}
 		defer conn.Close()
 		defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
@@ -231,7 +236,11 @@ func (r *reviewCopy) strictExchange(job assignment, cancelled func() bool, durat
 		if probe && (response.State == "ready" || response.State == "worker-ready") {
 			return &strictReviewReport{State: "blocked", Detail: "The strict REVIEW broker did not confirm worker readiness with tool versions. Check the broker version."}, false, nil
 		}
-		if response.State == "ready" {
+		uploaded := response.State == "ready"
+		if uploaded {
+			if cancelled() || ctx.Err() != nil {
+				return nil, false, context.Canceled
+			}
 			err = writeStrictTree(conn, root, files)
 			if err == nil {
 				response, err = readResponse()
@@ -244,17 +253,31 @@ func (r *reviewCopy) strictExchange(job assignment, cancelled func() bool, durat
 			response.Base != nil || response.Candidate != nil || response.Observation != "" || response.BaseIdentity != "" {
 			return nil, false, errors.New("invalid strict REVIEW response")
 		}
+		// A prerequisite blocker may arrive instead of ready. An execution
+		// verdict is impossible before the export has been transferred.
+		if !uploaded {
+			raw, err := base64.StdEncoding.DecodeString(response.Payload)
+			var receipt struct{ State string }
+			if err != nil || json.Unmarshal(raw, &receipt) != nil ||
+				(receipt.State != "blocked" && receipt.State != "timeout" && receipt.State != "cancelled") {
+				return &strictReviewReport{State: "invalid", Detail: "Unexpected strict REVIEW receipt before export."}, false, nil
+			}
+		}
 		return &response, false, nil
 	}
 	report, beforeReady, err := transfer()
-	// With MaxConnections=1 the broker socket can briefly reject the second
-	// connection while systemd reaps the first unit. No test archive was sent.
-	retryBeforeUpload := source == "candidate" || (source == "base" && job.Profile != nil && (*job.Profile == "development-review" || *job.Profile == "administrative-review"))
-	for attempt := 0; retryBeforeUpload && beforeReady && attempt < 4 &&
-		(errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)); attempt++ {
+	// Socket activation may race with teardown of the preceding unit. Only
+	// replay the handshake. Once ready, the peer may own an execution even if
+	// the final response is lost. All attempts share the original deadline.
+	for attempt := 0; beforeReady && attempt < 4 && ctx.Err() == nil && !cancelled() &&
+		(errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) ||
+			errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE)); attempt++ {
 		select {
 		case <-ctx.Done():
 		case <-time.After(250 * time.Millisecond):
+		}
+		if ctx.Err() != nil || cancelled() {
+			break
 		}
 		report, beforeReady, err = transfer()
 	}
@@ -273,7 +296,11 @@ func (r *reviewCopy) strictExchange(job assignment, cancelled func() bool, durat
 		if probe {
 			return &strictReviewReport{State: "blocked", Detail: "The strict REVIEW broker did not complete the worker readiness check. Check the broker version and service logs."}
 		}
-		return &strictReviewReport{State: "incomplete"}
+		detail := "Strict REVIEW handshake did not finish. No export was sent."
+		if !beforeReady {
+			detail = "Strict REVIEW did not return a complete receipt. No automatic replay after upload."
+		}
+		return &strictReviewReport{State: "incomplete", Detail: detail}
 	}
 }
 
@@ -331,7 +358,6 @@ func writeStrictTree(w io.Writer, path string, files map[string]reviewFile) erro
 	}
 	// Match the receiver's streaming tar record size without half-closing
 	// the socket, which is reserved for detecting a disconnected supervisor.
-	const record = 10240
-	_, err = w.Write(make([]byte, (record-out.size%record)%record))
+	_, err = w.Write(make([]byte, (strictRecordSize-out.size%strictRecordSize)%strictRecordSize))
 	return err
 }

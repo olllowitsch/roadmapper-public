@@ -21,7 +21,8 @@ type testDBBinding struct {
 	Agent     string `json:"agent"`
 	Workspace string `json:"workspace"`
 	Job       string `json:"job"`
-	Revision  string `json:"revision"`
+	Run       string `json:"milestone_run_id,omitempty"`
+	Revision  string `json:"revision,omitempty"`
 	Execution string `json:"execution"`
 	Source    string `json:"source"`
 }
@@ -43,13 +44,18 @@ func administrativeHost(path string) bool {
 	return developmentAvailable() && err == nil && info.Mode().Type() == os.ModeSocket
 }
 
+func (job assignment) administrativeBinding(source string) testDBBinding {
+	return testDBBinding{Agent: os.Getenv("ROADMAP_TEST_DB_AGENT"), Workspace: job.WorkspaceID, Job: job.ID,
+		Run: job.Worktree.Run, Revision: job.Worktree.Revision, Execution: job.ExecutionID, Source: source}
+}
+
 func administrativeRequest(ctx context.Context, job assignment, source, op string) (net.Conn, *json.Decoder, testDBResponse, error) {
 	var response testDBResponse
 	path := os.Getenv("ROADMAP_TEST_DB_BROKER")
 	if !administrativeHost(path) {
 		return nil, nil, response, errors.New("authorized PostgreSQL test broker socket or host opt-in is missing")
 	}
-	binding := testDBBinding{os.Getenv("ROADMAP_TEST_DB_AGENT"), job.WorkspaceID, job.ID, job.Worktree.Revision, job.ExecutionID, source}
+	binding := job.administrativeBinding(source)
 	dialer := net.Dialer{Timeout: 3 * time.Second}
 	conn, err := dialer.DialContext(ctx, "unix", path)
 	if err != nil {

@@ -1,27 +1,22 @@
-"""Update an installation owned by the local Ansible installer."""
-import fcntl
-import filecmp
+"""Verify V4 installations and quiesce local services for a consistent backup."""
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import stat
 import subprocess
-import sys
 import tarfile
 import tempfile
 import time
 
 import host
-from release_version import INTERNAL_VERSION, PUBLIC_VERSION, SCHEMA, check_migrations, schema
+from release_version import SCHEMA, check_migrations, schema
 from database import DB, OWNER, WEB, Database
 
-FORMAT = "roadmapper-m50.30"
 WEB_UNIT = "roadmapper.service"
-FENCE_NAME = "90-roadmapper-update.conf"
+FENCE_NAME = "90-roadmapper-backup.conf"
 EXEC_FIELDS = ("ExecStartEx", "ExecStartPreEx", "ExecConditionEx", "ExecStartPostEx",
                "ExecStopEx", "ExecStopPostEx")
 SYSTEMD = "org.freedesktop.systemd1"
@@ -59,22 +54,6 @@ def save(path, data):
     sync_dir(path.parent)
 
 
-def same_tree(left, right):
-    left_entries = sorted(left.rglob("*"))
-    right_entries = sorted(right.rglob("*"))
-    if [p.relative_to(left) for p in left_entries] != [p.relative_to(right) for p in right_entries]:
-        return False
-    for a, b in zip(left_entries, right_entries):
-        mode = a.lstat().st_mode
-        if mode != b.lstat().st_mode or b.lstat().st_uid != os.geteuid():
-            return False
-        if stat.S_ISLNK(mode) and os.readlink(a) != os.readlink(b):
-            return False
-        if stat.S_ISREG(mode) and not filecmp.cmp(a, b, shallow=False):
-            return False
-    return True
-
-
 def extract(payload, destination):
     # npm's relative .bin symlinks are supported. Refuse devices, escaping
     # paths, duplicate names and hard links before unpacking the payload.
@@ -95,11 +74,15 @@ def extract(payload, destination):
 
 def release_info(tree):
     version = json.loads(controlled(tree / "package.json", stat.S_ISREG).read_text())["version"]
-    schema(version)
+    expected = schema(version)
+    profile = json.loads(controlled(tree / "config/installation.json", stat.S_ISREG).read_text())
+    require(profile == dict(version=version, mode="fresh", schema=expected) and type(profile["schema"]) is int,
+            "Expected the V4 fresh installation profile.")
+    require(not host.exists(tree / "update-release.json"), "Expected the original V4 installation payload.")
     metadata = controlled(tree / "release-build.json", stat.S_ISREG)
     build = json.loads(metadata.read_text())
     require(build.get("version") == version and BUILD.fullmatch(build.get("buildId", ""))
-            and (version != PUBLIC_VERSION or build.get("schema") == SCHEMA),
+            and type(build.get("schema")) is int and build["schema"] == expected,
             f"Invalid version, build or schema metadata: {metadata}")
     lock = json.loads(controlled(tree / "package-lock.json", stat.S_ISREG).read_text())
     require(lock.get("version") == version == lock["packages"][""].get("version"), "Release package and lock versions disagree.")
@@ -107,6 +90,9 @@ def release_info(tree):
 
 
 def migrations(tree):
+    manifest = controlled(tree / f"ansible/roles/roadmapper_install/files/schema-{SCHEMA:03d}.sha256", stat.S_ISREG)
+    require(manifest.read_bytes() == Path(__file__).with_name(manifest.name).read_bytes(),
+            "Installed migration manifest differs from the verified release.")
     paths = check_migrations(tree / "migrations")
     for path in paths:
         controlled(path, stat.S_ISREG)
@@ -117,61 +103,24 @@ def history(paths):
     return [f"{i}|{path.name}" for i, path in enumerate(paths, 1)]
 
 
-class Update:
-    allow_external_agents = False
-
-    def __init__(self, bundle, selected_source):
-        self.bundle = bundle
-        self.selected_source = selected_source
+class InstalledRelease:
+    def __init__(self):
         self.config = host.CONFIG
         self.prefix = host.PREFIX
         self.current = self.prefix / "current"
         self.reservation = self.config / "install.json"
-        self.pending = self.config / "update-pending.json"
+        self.pending = self.config / "backup-pending.json"
         self.phase = "preflight"
         self.stopped = []
         self.groups = {}
         self.fences = []
         self.fence_plan = {}
-        self.cutover = False
-
-    def load(self, candidate):
-        controlled(self.bundle, stat.S_ISDIR)
-        manifest = controlled(self.bundle / "update.json", stat.S_ISREG)
-        payload = controlled(self.bundle / "payload.tar.gz", stat.S_ISREG)
-        spec = json.loads(manifest.read_text())
-        self.target = spec["payload_sha256"]
-        require(spec["format"] == FORMAT and HEX.fullmatch(self.selected_source)
-                and HEX.fullmatch(self.target) and digest(payload) == self.target,
-                "Invalid selected source or target payload checksum.")
-        extract(payload, candidate)
-        self.candidate = candidate
-        self.target_version, self.target_build = release_info(candidate)
-        require(spec == dict(format=FORMAT, payload_sha256=self.target, version=self.target_version,
-                             buildId=self.target_build, schema=SCHEMA)
-                and self.target_version == PUBLIC_VERSION
-                and json.loads((candidate / "update-release.json").read_text()) == {"format": FORMAT},
-                "Update manifest, build and payload disagree.")
-        self.target_files = migrations(candidate)
-        require(len(self.target_files) == schema(self.target_version), "Incomplete target migration history.")
-
-        self.load_installed()
-        require(self.installed in (self.selected_source, self.target), "The selected source is not the installed payload.")
-        self.destination = self.prefix / self.target
-        if host.exists(self.destination):
-            controlled(self.destination, stat.S_ISDIR)
-            require(same_tree(candidate, self.destination), f"Existing target differs from selected payload: {self.destination}")
-        if self.installed != self.target:
-            require(self.source_version == INTERNAL_VERSION, "Unsupported update source. Only managed internal V3 at schema 061 can upgrade to 3.0.0. An exact payload replay is allowed.")
-        require([(p.name, digest(p)) for p in self.source_files] ==
-                [(p.name, digest(p)) for p in self.target_files[:len(self.source_files)]],
-                "Installed migration files are incompatible with the selected release.")
 
     def load_installed(self):
         controlled(self.config, stat.S_ISDIR)
         controlled(self.prefix, stat.S_ISDIR)
         controlled(host.STATE, stat.S_ISDIR)
-        require(not host.exists(self.pending), f"An incomplete update needs investigation: {self.pending}")
+        require(not host.exists(self.pending), f"An incomplete backup needs investigation: {self.pending}")
         raw_reservation = controlled(self.reservation, stat.S_ISREG, private=True).read_bytes()
         self.settings = json.loads(raw_reservation)
         require(raw_reservation == host.identity(self.settings), f"Invalid installation reservation: {self.reservation}")
@@ -187,7 +136,7 @@ class Update:
         require(profile in {("dedicated", "nginx_private", host.DEFAULT_AGENT),
                             ("shared", "nginx_existing", host.ISOLATED_AGENT),
                             ("shared", "nginx_existing", host.DEFAULT_AGENT)},
-                "Unsupported update profile. See ANSIBLE-M50.30.md.")
+                "Unsupported backup profile. See ANSIBLE-M50.50.md.")
         self.agent_unit = self.account + ".service"
         self.proxy_unit = "roadmapper-proxy.service" if profile[1] == "nginx_private" else None
         self.units = (WEB_UNIT, self.agent_unit) + ((self.proxy_unit,) if self.proxy_unit else ())
@@ -254,8 +203,8 @@ class Update:
         parent = host.UNITS / (name + ".d")
         if host.exists(parent):
             controlled(parent, stat.S_ISDIR)
-        require(not any(Path(path).name.endswith("roadmapper-update.conf") for path in paths)
-                and not host.exists(parent / FENCE_NAME), f"Existing update fence for {name}.")
+        require(not any(Path(path).name.endswith("roadmapper-backup.conf") for path in paths)
+                and not host.exists(parent / FENCE_NAME), f"Existing backup fence for {name}.")
         # systemd orders effective drop-ins by basename across its search
         # paths, including type-wide, dash-prefix and alias drop-ins.
         names = [os.fsencode(Path(path).name) for path in paths]
@@ -263,9 +212,9 @@ class Update:
         last = names[-1] if names else b""
         basename = FENCE_NAME if last < os.fsencode(FENCE_NAME) else os.fsdecode(last) + "." + FENCE_NAME
         require(len(os.fsencode(basename)) <= os.pathconf(host.UNITS, "PC_NAME_MAX"),
-                f"Cannot place an update fence after the effective drop-ins for {name}.")
+                f"Cannot place a backup fence after the effective drop-ins for {name}.")
         fence = parent / basename
-        require(not host.exists(fence), f"Existing update fence: {fence}")
+        require(not host.exists(fence), f"Existing backup fence: {fence}")
         self.fence_plan[name] = (fence, paths)
 
     def process(self, unit, executable):
@@ -341,17 +290,17 @@ class Update:
             (WEB, "-x", self.current / "bin/node"),
             (WEB, "-r", self.current / "dist/server.js"),
             (WEB, "-x", self.prefix),
-            (WEB, "-x", self.candidate / "bin/node"),
-            (WEB, "-r", self.candidate / "dist/server.js"),
-            (WEB, "-r", self.candidate / "node_modules/pg/package.json"),
-            (WEB, "-r", self.candidate / "release-build.json"),
-            (WEB, "-r", self.candidate / "migrations"),
+            (WEB, "-x", self.source / "bin/node"),
+            (WEB, "-r", self.source / "dist/server.js"),
+            (WEB, "-r", self.source / "node_modules/pg/package.json"),
+            (WEB, "-r", self.source / "release-build.json"),
+            (WEB, "-r", self.source / "migrations"),
             (WEB, "-w", host.STATE / "state"),
             (WEB, "-x", host.STATE / "state"),
             (WEB, "-x", self.settings["socket"]),
             (self.account, "-x", self.current / "bin/roadmapper-agent"),
             (self.account, "-x", self.prefix),
-            (self.account, "-x", self.candidate / "bin/roadmapper-agent"),
+            (self.account, "-x", self.source / "bin/roadmapper-agent"),
             (self.account, "-r", agent_config),
             (self.account, "-x", self.spool),
             (self.account, "-w", self.spool),
@@ -361,9 +310,9 @@ class Update:
             self.path(user, flag, path)
         if self.ca:
             self.path(self.account, "-r", self.ca)
-        require(self.user(WEB, self.candidate / "bin/node", "--version").startswith("v24.") and
-                self.user(self.account, self.candidate / "bin/roadmapper-agent", "-version") == self.target_version,
-                "Target runtime or agent is incompatible.")
+        require(self.user(WEB, self.source / "bin/node", "--version").startswith("v24.") and
+                self.user(self.account, self.source / "bin/roadmapper-agent", "-version") == self.source_version,
+                "Installed runtime or agent is incompatible.")
         host.tls_check(self.settings)
         if self.proxy_unit:
             nginx = str(host.NGINX)
@@ -403,9 +352,8 @@ class Update:
                  THEN 'unconfirmed stdout cleanup'
             ELSE 'idle' END""")
         require(reason == "idle", f"Quiescence refused: {reason}.")
-        if not self.allow_external_agents:
-            require(self.db.rows("SELECT count(*) FROM public.agents") == "1",
-                    "Quiescence refused: additional registered agents.")
+        require(self.db.rows("SELECT count(*) FROM public.milestone_runs WHERE stage <> 'accepted'") == "0",
+                "Quiescence refused: an open milestone run owns a development worktree.")
         lock = self.spool / ".lock"
         require(lock.is_file() and not lock.is_symlink(), f"Missing or unsafe agent lock: {lock}")
         try:
@@ -414,22 +362,21 @@ class Update:
             raise ValueError(f"Unconfirmed or unreadable records in {self.spool}.") from None
 
     def check_spool(self):
-        self.user(self.account, "/usr/bin/python3", "-I", self.candidate / "scripts/update-spool.py", self.spool)
+        self.user(self.account, "/usr/bin/python3", "-I", self.source / "scripts/spool-check.py", self.spool)
 
     def record(self, phase):
         self.phase = phase
         self.journal["phase"] = phase
-        save(self.run_directory / "update.json", (json.dumps(self.journal, indent=2) + "\n").encode())
+        save(self.run_directory / "backup.json", (json.dumps(self.journal, indent=2) + "\n").encode())
 
     def begin(self):
-        backups = host.STATE / "updates"
+        backups = host.STATE / "backups"
         backups.mkdir(mode=0o700, exist_ok=True)
         controlled(backups, stat.S_ISDIR, private=True)
-        self.run_directory = Path(tempfile.mkdtemp(prefix="m50.30-", dir=backups))
+        self.run_directory = Path(tempfile.mkdtemp(prefix="capture-", dir=backups))
         sync_dir(backups)
-        self.journal = dict(source=self.installed, target=self.target, source_build=self.source_build,
-                            target_build=self.target_build, agent_id=self.agent_id,
-                            schema_before=len(self.source_files), schema_target=len(self.target_files))
+        self.journal = dict(operation="standalone backup", source=self.installed, source_build=self.source_build,
+                            agent_id=self.agent_id, schema=SCHEMA)
         self.record("quiescence")
         host.atomic(self.pending, (str(self.run_directory) + "\n").encode(), exclusive=True)
         sync_dir(self.config)
@@ -469,7 +416,7 @@ class Update:
             require(paths == [*original, str(dropin)]
                     and any(c[:4] == ["ConditionPathExists", False, True, str(self.pending)] for c in conditions)
                     and self.property(unit, "NeedDaemonReload") == "no" and self.pending.is_file(),
-                    f"Update start fence is not effective for {unit}.")
+                    f"Backup start fence is not effective for {unit}.")
 
         if self.proxy_unit:
             policy = self.effective(self.proxy_unit, "Service", "KillMode", "KillSignal",
@@ -533,42 +480,6 @@ class Update:
         self.pending.unlink()
         sync_dir(self.config)
 
-    def backup(self):
-        self.record("database backup")
-        dump = self.run_directory / "roadmapper.dump"
-        self.db.dump(dump)
-        checksum = digest(dump)
-        save(dump.with_suffix(".dump.sha256"), f"{checksum}  {dump.name}\n".encode())
-        require(digest(dump) == checksum, "Database backup checksum verification failed.")
-        self.journal["backup_sha256"] = checksum
-
-    def stage(self):
-        self.record("release staging")
-        if not host.exists(self.destination):
-            with tempfile.TemporaryDirectory(dir=self.prefix, prefix=".update-") as directory:
-                staged = Path(directory) / "release"
-                shutil.copytree(self.candidate, staged, symlinks=True)
-                require(same_tree(self.candidate, staged), "Staged release differs from the verified payload.")
-                # Flush the copied files before recording a link that can survive power loss.
-                self.command("sync", "-f", staged)
-                staged.rename(self.destination)
-                sync_dir(self.prefix)
-
-    def activate(self):
-        require(self.db.migration_history() == history(self.target_files), "Target database schema history is incomplete.")
-        require(self.agent_identity() == self.agent_id, "The registered local agent changed before the release switch.")
-        self.record("release switch")
-        require(os.readlink(self.current) == self.installed and
-                self.reservation.read_bytes() == host.identity(self.settings),
-                "Release reservation or link changed during maintenance.")
-        with tempfile.TemporaryDirectory(dir=self.prefix, prefix=".switch-") as directory:
-            link = Path(directory) / "current"
-            link.symlink_to(self.target)
-            self.cutover = True
-            link.replace(self.current)
-            sync_dir(self.prefix)
-        save(self.reservation, host.identity(dict(self.settings, payload_sha256=self.target)))
-
     def ready(self, tree, version, build, previous_heartbeat, label):
         # systemctl start can succeed for a skipped unit. Also wait for the
         # listener and a heartbeat newer than the activation attempt.
@@ -586,108 +497,19 @@ class Update:
                     raise ValueError(f"{label} did not become ready: {error}") from None
                 time.sleep(1)
 
-    def verify(self, previous_heartbeat):
-        self.record("live verification")
-        self.open_units()
-        self.ready(self.destination, self.target_version, self.target_build, previous_heartbeat, "Target release")
-        require(self.agent_identity() == self.agent_id and self.db.migration_history() == history(self.target_files)
-                and self.db.rows("SELECT count(*) FROM public.schema_migrations", os_user=WEB, role=WEB) ==
-                str(len(self.target_files)), "Target schema or local agent identity verification failed.")
-        self.record("verified")
-        self.dismiss_pending()
-
     def recover_source(self, failed_phase):
         # The database uses this host clock over its private Unix socket.
         # Require a newer heartbeat even if the agent never stopped.
         since = time.time()
-        self.open_units()
         require(os.readlink(self.current) == self.installed and
                 self.reservation.read_bytes() == host.identity(self.settings) and
                 self.db.migration_history() == history(self.source_files) and self.agent_identity() == self.agent_id,
                 "Source release, schema or local agent identity changed.")
+        self.db.check_schema()
+        self.open_units()
         self.ready(self.source, self.source_version, self.source_build, since, "Source release")
-        self.record(f"aborted before migration or switch; source verified ({failed_phase})")
+        self.record(f"backup source verified ({failed_phase})")
         self.dismiss_pending()
 
     def heartbeat_time(self):
         return float(self.db.rows(f"SELECT extract(epoch from last_seen_at) FROM public.agents WHERE id = '{self.agent_id}'"))
-
-    def run(self, candidate, apply):
-        self.load(candidate)
-        self.preflight()
-        report = f"{self.origin} | {self.target_version} · {self.target_build} | agent {self.agent_id}"
-        if self.installed == self.target:
-            print(f"Already verified: {report} | schema {len(self.target_files)}")
-            return False
-        self.phase = "quiescence preflight"
-        self.idle()
-        if not apply:
-            print(f"Ready: {report} | schema {len(self.source_files)} → {len(self.target_files)}")
-            return False
-
-        self.apply()
-        print(f"Verified: {report} | schema {len(self.source_files)} → {len(self.target_files)} | {self.run_directory}")
-        return True
-
-    def apply(self):
-        self.begin()
-        try:
-            self.close_web()
-            fd = os.open(self.spool / ".lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as lock:
-                require(stat.S_ISREG(os.fstat(lock.fileno()).st_mode), "Unsafe local agent spool lock.")
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self.idle(disconnected=True)
-                self.check_fences()
-                self.check_stopped(self.units)
-                self.backup()
-                self.stage()
-                self.idle(disconnected=True)
-                previous_heartbeat = self.heartbeat_time()
-                self.check_fences()
-                self.check_stopped(self.units)
-                self.check_schema_before_switch()
-                self.activate()
-            self.verify(previous_heartbeat)
-        except Exception as error:
-            failed_phase = self.phase
-            if not self.cutover:
-                try:
-                    self.recover_source(failed_phase)
-                except Exception as cleanup:
-                    self.journal.update(failed_phase=failed_phase, recovery_error=str(cleanup))
-                    self.record("source recovery failed")
-                    raise ValueError(f"{failed_phase}: {error}. Source recovery failed: {cleanup}. See {self.pending}.") from None
-                raise ValueError(f"{failed_phase}: {error}. Source release kept. See {self.run_directory}.") from None
-            self.journal.update(failed_phase=failed_phase, failure=str(error))
-            self.record("activation requires investigation")
-            raise ValueError(f"{failed_phase}: {error}. See the pending journal at {self.pending}.") from None
-
-    def check_schema_before_switch(self):
-        require(self.db.migration_history() == history(self.source_files),
-                "Database schema history changed during maintenance.")
-
-
-def main():
-    directory, selected_source, mode = sys.argv[1:]
-    require(os.geteuid() == 0 and mode in {"--apply", "--check"}, "Use update-local.sh as root.")
-    update = Update(Path(directory).resolve(), selected_source)
-    try:
-        # Same inode as install-local.sh. Lock inside the helper so direct
-        # invocation of the update playbook shares the same serialization.
-        lock = os.open("/run/lock", os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ValueError("A local installation or update already holds /run/lock.") from None
-            with tempfile.TemporaryDirectory(prefix="roadmapper-update-") as temporary:
-                print("changed" if update.run(Path(temporary), mode == "--apply") else "ok")
-        finally:
-            os.close(lock)
-    except (ValueError, TypeError, KeyError, OSError, tarfile.TarError, subprocess.SubprocessError) as error:
-        sys.exit(f"Roadmapper update ({update.phase}): {error}")
-
-
-if __name__ == "__main__":
-    main()

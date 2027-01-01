@@ -25,8 +25,8 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import host
-from release_version import INTERNAL_VERSION, PUBLIC_VERSION, migration_history, migration_manifest, schema
-import update
+from release_version import PUBLIC_VERSION, migration_history, migration_manifest
+import maintenance
 from database import DB, OWNER, WEB, Database
 
 TOOLS = Path(__file__).resolve().parents[4] / "scripts"
@@ -38,7 +38,7 @@ import backup_retention as retention
 FORMAT = "roadmapper-m50.50"
 MACHINE = re.compile(r"[a-f0-9]{32}")
 CLUSTER = re.compile(r"[0-9]+")
-require = update.require
+require = maintenance.require
 
 
 def machine_id():
@@ -109,14 +109,20 @@ def db_layout(db):
 
 
 def table_hashes(db, scratch):
-    tables = db.rows("""SELECT relname FROM pg_class WHERE relnamespace='public'::regnamespace
-                        AND relkind IN ('r','S') AND relname <> 'operator_sessions' ORDER BY relname""").splitlines()
+    tables = db.rows("""SELECT relname, relkind FROM pg_class WHERE relnamespace='public'::regnamespace
+                        AND relkind IN ('r','S') AND relname NOT IN ('operator_sessions', 'mcp_operator_requests')
+                        ORDER BY relname""").splitlines()
     result = {}
-    for table in tables:
+    for entry in tables:
+        table, kind = entry.split("|")
         require(re.fullmatch(r"[a-z_][a-z0-9_]*", table), "Unexpected Roadmapper table name.")
         sql = ("SET TIME ZONE 'UTC'; SET DATESTYLE TO ISO, MDY; "
                f"COPY (SELECT row_to_json(t)::text AS row FROM public.{table} t "
                'ORDER BY row_to_json(t)::text COLLATE "C") TO STDOUT')
+        if kind == "S":
+            # Sequence relations have no composite type. Only last_value and
+            # is_called survive pg_dump/setval, not the WAL cache counter.
+            sql = f"COPY (SELECT last_value, is_called FROM public.{table}) TO STDOUT"
         with tempfile.TemporaryFile(dir=scratch) as out:
             subprocess.run(db.command(db.bin / "psql", "-XAtqw", "-v", "ON_ERROR_STOP=1", "-c", sql),
                            stdout=out, stderr=subprocess.PIPE, check=True, timeout=120)
@@ -166,7 +172,7 @@ def profile(settings):
         ("dedicated", "nginx_private", host.DEFAULT_AGENT),
         ("shared", "nginx_existing", host.DEFAULT_AGENT),
         ("shared", "nginx_existing", host.ISOLATED_AGENT)}, "Unsupported reserved recovery profile.")
-    return (update.WEB_UNIT, account + ".service") + (("roadmapper-proxy.service",) if proxy == "nginx_private" else ())
+    return (maintenance.WEB_UNIT, account + ".service") + (("roadmapper-proxy.service",) if proxy == "nginx_private" else ())
 
 
 def managed_state():
@@ -192,17 +198,17 @@ class Layout:
         require(not any(a == b or a.is_relative_to(b) or b.is_relative_to(a)
                         for i, a in enumerate(self.roots) for b in self.roots[i + 1:]),
                 "Backup roots overlap.")
-        self.excluded = (host.CONFIG / "update-pending.json", host.CONFIG / "nginx-loaded")
+        self.excluded = (host.CONFIG / "backup-pending.json", host.CONFIG / "nginx-loaded")
 
     def link(self, path, target):
         if path == host.PREFIX / "current":
-            return bool(update.HEX.fullmatch(target))
+            return bool(maintenance.HEX.fullmatch(target))
         if os.path.isabs(target):
             return False
         resolved = Path(os.path.normpath(path.parent / target))
         if path.is_relative_to(host.PREFIX):
             rel = path.relative_to(host.PREFIX)
-            return len(rel.parts) > 1 and bool(update.HEX.fullmatch(rel.parts[0])) and resolved.is_relative_to(
+            return len(rel.parts) > 1 and bool(maintenance.HEX.fullmatch(rel.parts[0])) and resolved.is_relative_to(
                 host.PREFIX / rel.parts[0])
         return path.is_relative_to(self.agent) and resolved.is_relative_to(self.agent)
 
@@ -220,7 +226,7 @@ class Layout:
         gid = {0: 0} | {u["gid"]: target_users[name]["gid"] for name, u in users.items()}
         members = archive.unpack_tree(dump, staging, users, roots=self.roots, exclude=self.excluded,
                                       link_allowed=self.link, link_boundary=self.agent, owner_map=(uid, gid))
-        require(not any(path.parent in self.dropins and path.name.endswith("roadmapper-update.conf")
+        require(not any(path.parent in self.dropins and path.name.endswith("roadmapper-backup.conf")
                         for path in members), "Backup includes a transient unit fence.")
         return members
 
@@ -250,77 +256,12 @@ def accounts(settings, *, fresh=False, create=False):
     return inventory
 
 
-class Maintenance(update.Update):
-    allow_external_agents = True
-
+class Maintenance(maintenance.InstalledRelease):
     def check_spool(self):
         # The maintenance bundle can be in a root-private directory. Execute
         # its installed checker as the Agent without granting bundle access.
         self.user(self.account, "/usr/bin/python3", "-I", "-c",
-                  (TOOLS / "update-spool.py").read_text(), self.spool)
-
-    def activate(self):
-        safe_db(self.db)
-        require(catalog(self.db)[-1] == -1, "The database connection limit is already changed.")
-        self.db.admin("ALTER DATABASE roadmapper CONNECTION LIMIT 0")
-        try:
-            safe_db(self.db)
-            self.check_schema_before_switch()
-            super().activate()
-        finally:
-            self.db.admin("ALTER DATABASE roadmapper CONNECTION LIMIT -1")
-
-    def __init__(self, source=""):
-        super().__init__(None, source)
-
-    def rollback(self, payload, expected, apply):
-        self.load_installed()
-        require(update.HEX.fullmatch(self.selected_source) and self.installed in (self.selected_source, expected)
-                and self.selected_source != expected, "The selected rollback source is not active.")
-        selected = update.controlled(self.prefix / self.selected_source, stat.S_ISDIR)
-        require(update.release_info(selected)[0] == PUBLIC_VERSION
-                and json.loads((selected / "update-release.json").read_text()) == {"format": update.FORMAT},
-                "Rollback requires the selected 3.0.0 update payload.")
-        require(update.HEX.fullmatch(expected) and update.digest(payload) == expected, "Rollback payload SHA-256 mismatch.")
-        self.target = expected
-        self.destination = update.controlled(self.prefix / expected, stat.S_ISDIR)
-        with tempfile.TemporaryDirectory(prefix="rollback-") as directory:
-            self.candidate = Path(directory)
-            update.extract(payload, self.candidate)
-            require(update.same_tree(self.candidate, self.destination), "Retained release differs from the verified payload.")
-        require(not host.exists(self.destination / "update-release.json"), "Select the retained pre-update release.")
-        self.candidate = self.destination
-        self.target_version, self.target_build = update.release_info(self.destination)
-        self.target_files = update.migrations(self.destination)
-        self.check_rollback_schema(update.migrations(selected))
-        self.preflight()
-        report = f"{self.selected_source} → {expected} | build {self.target_build} | schema {len(self.target_files)}"
-        if self.installed == expected:
-            print(f"Already verified: {report}")
-            return False
-        self.idle()
-        if apply:
-            self.apply()
-            print(f"Rollback verified: {report} | journal {self.run_directory}")
-        else:
-            print(f"Rollback ready: {report}")
-        return apply
-
-    def check_rollback_schema(self, source):
-        require(self.target_version == INTERNAL_VERSION
-                and len(self.target_files) == schema(self.target_version)
-                and [(p.name, update.digest(p)) for p in source] ==
-                    [(p.name, update.digest(p)) for p in self.target_files]
-                and self.db.migration_history() == update.history(self.target_files),
-                "Incompatible rollback schema or release family. The database and active release were kept.")
-
-    def check_schema_before_switch(self):
-        self.check_rollback_schema(self.source_files)
-
-    def begin(self):
-        super().begin()
-        self.journal["operation"] = "release rollback" if self.target != self.installed else "standalone backup"
-        self.record("quiescence")
+                  (TOOLS / "spool-check.py").read_text(), self.spool)
 
     @contextmanager
     def closed_source(self, users):
@@ -362,7 +303,7 @@ class Maintenance(update.Update):
             require(set(map(Path, paths)) == (set(parent.iterdir()) if host.exists(parent) else set()) and
                     all(Path(p).parent == parent and Path(p).suffix == ".conf" for p in paths),
                     f"Effective unit overrides are outside the reserved unit directory: {unit}")
-        pid = self.process(update.WEB_UNIT, self.source / "bin/node")
+        pid = self.process(maintenance.WEB_UNIT, self.source / "bin/node")
         verifier = effective_verifier(pid)
         if verifier:
             path = Path(host.normalized_path(verifier))
@@ -381,15 +322,12 @@ class Maintenance(update.Update):
                     "The effective shared site differs from the reserved Roadmapper site.")
         for path in layout.tls:
             archive.regular(path)
-            update.controlled(path, stat.S_ISREG, private=path == layout.tls[1])
+            maintenance.controlled(path, stat.S_ISREG, private=path == layout.tls[1])
         return layout, verifier, dropins
 
     def full_backup(self, args):
         self.load_installed()
         private(args.directory)
-        self.target = self.installed
-        self.target_build, self.target_version = self.source_build, self.source_version
-        self.candidate, self.target_files = self.source, self.source_files
         self.preflight()
         check_web_database_environment(self)
         self.idle()
@@ -408,11 +346,14 @@ class Maintenance(update.Update):
                 archive.check_backup_alias(args.directory, entries)
                 git = git_state(self.db, self.agent_id, self.account, layout.workspace, entries)
                 contents = table_hashes(self.db, scratch)
+                # Session-bound MCP approvals cannot be replayed after a restore.
+                # Keep the durable operator policy and dispatch audit.
                 self.db.dump(scratch / "roadmapper.dump", "--exclude-table-data=public.operator_sessions",
+                             "--exclude-table-data=public.mcp_operator_requests",
                              "--lock-wait-timeout=5000")
                 archive.tree_archive(scratch / "filesystem.tar", entries)
                 require(entries == layout.scan(users, fences) and contents == table_hashes(self.db, scratch) and
-                        self.db.migration_history() == update.history(self.source_files),
+                        self.db.migration_history() == maintenance.history(self.source_files),
                         "Database or filesystem changed during capture.")
                 external_agents = self.db.rows(f"SELECT id FROM public.agents WHERE id <> '{self.agent_id}' ORDER BY id").splitlines()
             stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -421,7 +362,7 @@ class Maintenance(update.Update):
                             roots=list(map(str, layout.roots)), verifier=verifier, dropins=dropins,
                             tls_scope=args.tls_scope, retention="managed" if args.retention_managed else "protected",
                             reservation=self.settings, pg_cluster=self.db.endpoint()[1], database=database,
-                            migration_history=update.history(self.source_files), migrations=migration_hashes(self.source_files),
+                            migration_history=maintenance.history(self.source_files), migrations=migration_hashes(self.source_files),
                             release=self.source_version, build=self.source_build, system_users=users,
                             tables=contents, git=git, components={p: archive.digest(scratch / p) for p in v1.PARTS})
             validate(manifest, machine_id(), self.agent_id)
@@ -444,25 +385,25 @@ def effective_verifier(pid):
 
 
 def migration_hashes(paths):
-    return {path.name: update.digest(path) for path in paths}
+    return {path.name: maintenance.digest(path) for path in paths}
 
 
 def validate(manifest, machine, agent):
     settings = manifest["reservation"]
     names = {WEB, host.agent_account(settings)}
     users = manifest["system_users"]
-    require(manifest["format"] == FORMAT and manifest["machine_id"] == machine and MACHINE.fullmatch(machine)
+    require(manifest["format"] == FORMAT and manifest["release"] == PUBLIC_VERSION
+            and manifest["machine_id"] == machine and MACHINE.fullmatch(machine)
             and manifest["agent_id"] == agent and archive.UUID.fullmatch(agent)
             and archive.UUID.fullmatch(manifest["backup_id"]) and CLUSTER.fullmatch(manifest["pg_cluster"])
-            and update.HEX.fullmatch(settings["payload_sha256"]) and settings["pg_major"] in (16, 18)
-            and schema(manifest["release"])
+            and maintenance.HEX.fullmatch(settings["payload_sha256"]) and settings["pg_major"] in (16, 18)
             and manifest["migration_history"] == migration_history()
             and manifest["migrations"] == {name: digest for digest, name in migration_manifest()}
             and set(users) == names and all(type(u[k]) is int and 0 < u[k] < 1000 for u in users.values() for k in ("uid","gid"))
             and all(len({u[k] for u in users.values()}) == len(names) for k in ("uid","gid"))
             and manifest["tls_scope"] in ("owned", "external") and manifest["retention"] in ("managed", "protected")
             and set(manifest["components"]) == set(v1.PARTS) and
-            all(update.HEX.fullmatch(sha) for sha in manifest["components"].values()), "Unsupported recovery manifest.")
+            all(maintenance.HEX.fullmatch(sha) for sha in manifest["components"].values()), "Unsupported recovery manifest.")
     return Layout(settings, manifest["tls_scope"] == "owned", manifest["verifier"], manifest["dropins"])
 
 
@@ -471,7 +412,7 @@ def restore_journal():
 
 
 def record(data):
-    update.save(restore_journal(), (json.dumps(data, sort_keys=True) + "\n").encode())
+    maintenance.save(restore_journal(), (json.dumps(data, sort_keys=True) + "\n").encode())
 
 
 def read_bundle(path, expected, scratch):
@@ -480,7 +421,7 @@ def read_bundle(path, expected, scratch):
     require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600, "Restore archive must be private.")
     local = scratch / "archive.tar"
     shutil.copyfile(path, local)
-    require(update.HEX.fullmatch(expected) and archive.digest(local) == expected, "Backup archive SHA-256 mismatch.")
+    require(maintenance.HEX.fullmatch(expected) and archive.digest(local) == expected, "Backup archive SHA-256 mismatch.")
     with tarfile.open(local, "r:") as source:
         for member in v1.verified_members(source):
             with source.extractfile(member) as src, (scratch / member.name).open("xb") as dest:
@@ -728,13 +669,13 @@ def restore(args):
         tree = staged(host.PREFIX / settings["payload_sha256"], sandbox)
         require((cfg / "install.json").read_bytes() == host.identity(manifest["reservation"])
                 and os.readlink(staged(host.PREFIX / "current", sandbox)) == settings["payload_sha256"]
-                and update.release_info(tree) == (manifest["release"], manifest["build"])
-                and migration_hashes(update.migrations(tree)) == manifest["migrations"],
+                and maintenance.release_info(tree) == (manifest["release"], manifest["build"])
+                and migration_hashes(maintenance.migrations(tree)) == manifest["migrations"],
                 "Archived release, reservation or migration files differ from the manifest.")
         check_private_proxy(sandbox, manifest["reservation"])
         if ca:
             check_network_files(sandbox, manifest["reservation"], manifest["agent_id"])
-            host.call("/usr/bin/python3", "-I", TOOLS / "update-spool.py", staged(layout.agent / "spool", sandbox))
+            host.call("/usr/bin/python3", "-I", TOOLS / "spool-check.py", staged(layout.agent / "spool", sandbox))
         else:
             tls = dict(settings)
             for key in ("certificate", "key", "ca_file"):
@@ -791,14 +732,14 @@ def restore(args):
                 if member.isfile():
                     require(archive.digest(installed) == archive.digest(staged(path, mapped)),
                             f"Published file differs: {path}")
-            update.save(host.CONFIG / "install.json", host.identity(settings))
+            maintenance.save(host.CONFIG / "install.json", host.identity(settings))
             if not ca:
                 env = host.CONFIG / "database.env"
                 content = env.read_text().splitlines(keepends=True)
                 for key, value in (("PGHOST", settings["socket"]), ("PGPORT", settings["pg_port"])):
                     require(sum(line.startswith(key + "=") for line in content) == 1, f"Unexpected {key} in web environment.")
                     content = [f"{key}={value}\n" if line.startswith(key + "=") else line for line in content]
-                update.save(env, "".join(content).encode())
+                maintenance.save(env, "".join(content).encode())
             else:
                 check_network_files(Path("/"), settings, manifest["agent_id"])
             check_restored_access(Maintenance(), layout, settings)
@@ -812,8 +753,10 @@ def restore(args):
             pg_restore(db, dump, "--dbname=roadmapper", "--single-transaction", "--exit-on-error")
             safe_db(db)
             db_layout(db)
+            db.check_schema()
             require(db.migration_history() == manifest["migration_history"] and table_hashes(db, scratch) == manifest["tables"]
-                    and db.rows("SELECT count(*) FROM public.operator_sessions") == "0",
+                    and db.rows("SELECT count(*) FROM public.operator_sessions") == "0"
+                    and db.rows("SELECT count(*) FROM public.mcp_operator_requests") == "0",
                     "Restored database differs from its manifest.")
             local = db.agent_id()
             identity = hashlib.sha256((host.CONFIG / "agent-token").read_bytes().rstrip(b"\n")).hexdigest()
@@ -847,7 +790,7 @@ def check_local_origin(settings):
 
 
 def check_web_database_environment(operation):
-    files, unset = operation.effective(update.WEB_UNIT, "Service", "EnvironmentFiles", "UnsetEnvironment")
+    files, unset = operation.effective(maintenance.WEB_UNIT, "Service", "EnvironmentFiles", "UnsetEnvironment")
     keys = {"PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "ROADMAP_ORIGIN", "ROADMAP_PORT"}
     require(files == [[str(host.CONFIG / "database.env"), False]]
             and not any(entry.split("=", 1)[0] in keys for entry in unset),
@@ -857,7 +800,7 @@ def check_web_database_environment(operation):
 def wait_for_web(operation):
     for attempt in range(25):
         try:
-            pid = operation.process(update.WEB_UNIT, operation.source / "bin/node")
+            pid = operation.process(maintenance.WEB_UNIT, operation.source / "bin/node")
             operation.http(operation.source_version, operation.source_build, pid)
             return pid
         except (ValueError, OSError, subprocess.SubprocessError):
@@ -877,9 +820,9 @@ def check_effective_account(pid, account, identity):
 def remove_published(path, identity, digest):
     info = path.lstat()
     require(stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) == tuple(identity)
-            and update.digest(path) == digest, f"Published file changed. Inspect {path} before recovery.")
+            and maintenance.digest(path) == digest, f"Published file changed. Inspect {path} before recovery.")
     path.unlink()
-    update.sync_dir(path.parent)
+    maintenance.sync_dir(path.parent)
 
 
 def withdraw_shared_site(settings, site, receipt, marker):
@@ -937,14 +880,14 @@ def hold_failed_activation(operation, layout, data, requested, marker):
 
 
 def activate(args):
-    data = archive.read_json(update.controlled(restore_journal(), stat.S_ISREG, private=True))
+    data = archive.read_json(maintenance.controlled(restore_journal(), stat.S_ISREG, private=True))
     require(data["phase"] == "ready offline", "Restore is not ready for activation. Inspect its private journal.")
     operation = Maintenance()
     operation.load_installed()
     require(data["machine"] == machine_id() and data["cluster"] == operation.db.preflight(require_reservation=True)
             and data["payload"] == operation.installed and data["profile"] == list(operation.units)
             and data["migrations"] == migration_hashes(operation.source_files)
-            and operation.db.migration_history() == update.history(operation.source_files)
+            and operation.db.migration_history() == maintenance.history(operation.source_files)
             and data["agent_id"] == operation.agent_identity(), "Restore target identity or schema changed.")
     operation.db.check_schema()
     config = archive.read_json(host.CONFIG / "agent.json")
@@ -1005,7 +948,7 @@ def activate(args):
             content = (host.CONFIG / "site.conf").read_bytes()
             identity = host.atomic(layout.site, content, 0o644, exclusive=True)
             data["published_site"] = dict(identity=identity, sha256=hashlib.sha256(content).hexdigest())
-            update.sync_dir(layout.site.parent)
+            maintenance.sync_dir(layout.site.parent)
             record(data)
             checked = subprocess.run([*nginx, "-T"], check=True, timeout=30, text=True, capture_output=True)
             require(f"# configuration file {layout.site}:" in checked.stdout
@@ -1025,9 +968,8 @@ def activate(args):
         operation.ready(operation.source, operation.source_version, operation.source_build, stamp, "Restored release")
         agent_pid = operation.process(operation.agent_unit, operation.source / "bin/roadmapper-agent")
         check_effective_account(agent_pid, operation.account, identities[operation.account])
-        pid = operation.process(update.WEB_UNIT, operation.source / "bin/node")
+        pid = operation.process(maintenance.WEB_UNIT, operation.source / "bin/node")
         require(effective_verifier(pid) == data["verifier"], "Effective MCP verifier path differs after activation.")
-        operation.target_version, operation.candidate = operation.source_version, operation.source
         # Keep this activation's journal in place through all live checks.
         operation._check_live_installation()
         if layout.site:
@@ -1040,7 +982,7 @@ def activate(args):
     except (Exception, KeyboardInterrupt):
         hold_failed_activation(operation, layout, data, requested, marker)
         raise
-    update.sync_dir(host.STATE)
+    maintenance.sync_dir(host.STATE)
     print(f"Restored release verified: {operation.installed} | agent {operation.agent_id}")
 
 
@@ -1063,11 +1005,6 @@ def parse_args(argv=None):
     for option in target_options:
         recovery.add_argument("--target-" + option)
     modes.add_parser("activate", allow_abbrev=False).add_argument("--confirm")
-    rollback = modes.add_parser("rollback", allow_abbrev=False)
-    rollback.add_argument("source")
-    rollback.add_argument("payload", type=Path)
-    rollback.add_argument("sha256")
-    rollback.add_argument("--apply", action="store_true")
     expiry = modes.add_parser("retention", allow_abbrev=False)
     expiry.add_argument("directory", type=Path)
     expiry.add_argument("days", type=int)
@@ -1091,7 +1028,7 @@ def cli():
     require(os.geteuid() == 0, "Run the local maintenance helper as root.")
     os_release = platform.freedesktop_os_release()
     require(os_release.get("ID") == "ubuntu" and os_release.get("VERSION_ID") == "26.04"
-            and platform.machine() == "x86_64", "V3 recovery requires Ubuntu 26.04 amd64.")
+            and platform.machine() == "x86_64", "V4 recovery requires Ubuntu 26.04 amd64.")
     os.umask(0o077)
     with v1.lock(Path("/run/lock"), os.O_DIRECTORY):
         if args.action == "backup":
@@ -1100,10 +1037,8 @@ def cli():
             restore(args)
         elif args.action == "activate":
             activate(args)
-        elif args.action == "rollback":
-            Maintenance(args.source).rollback(args.payload, args.sha256, args.apply)
         else:
-            update.require_no_pending_restore()
+            maintenance.require_no_pending_restore()
             operation = Maintenance()
             operation.load_installed()
             retention.expire(args.directory, args.days, args.apply, operation.agent_identity(), retention_destination,

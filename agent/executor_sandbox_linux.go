@@ -229,11 +229,17 @@ grep -Eq '^NoNewPrivs:[[:blank:]]+1$' /proc/self/status
 grep -Eq '^CapEff:[[:blank:]]+0+$' /proc/self/status
 test ! -e /run/credentials
 test ! -w /
+test -r .
+test -x .
+file=$(mktemp "$TMPDIR/.check.XXXXXXXX")
+rm -- "$file"
 case "$1" in
-  CODE) test -w . && test ! -w .git && test ! -w .codex && test ! -w .agents && test ! -w .claude ;;
+  CODE)
+    test -w .
+    for entry in .git .codex .agents .claude; do test ! -w "$entry"; done ;;
   *) test ! -w . ;;
 esac
-`, "roadmapper-sandbox"}
+` + review.checkpointMountProbe(), "roadmapper-sandbox"}
 	for _, ns := range namespaces {
 		id, err := os.Readlink("/proc/self/ns/" + ns)
 		if err != nil {

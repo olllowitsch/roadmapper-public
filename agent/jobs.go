@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -32,6 +34,9 @@ const maxPromptBytes = 256 * 1024
 const maxControlReply = 256 * 1024
 
 type assignment struct {
+	TestEnvironment json.RawMessage       `json:"test_environment,omitempty"`
+	ResultContract  int                   `json:"result_contract,omitempty"`
+	TestCandidate   string                `json:"test_candidate,omitempty"`
 	Binding         *executorBinding      `json:"executor_binding,omitempty"`
 	MilestoneReview *milestoneReviewOrder `json:"milestone_review,omitempty"`
 	RoadmapPlanner  bool                  `json:"roadmap_planner,omitempty"`
@@ -66,6 +71,9 @@ type assignment struct {
 }
 
 func (job assignment) validCodeBinding() bool {
+	if job.hasMilestonePlan() {
+		return job.Type == "CODE" && job.validMilestonePlan()
+	}
 	var binding struct {
 		Base     string       `json:"code_base"`
 		Revision string       `json:"code_revision"`
@@ -124,8 +132,16 @@ func (job assignment) valid() bool {
 	if job.AssignmentText != "" && (job.Type == "HELPER" || len(job.AssignmentText) > 1024*1024) {
 		return false
 	}
-	if job.Type == "REVIEW" {
+	plan := job.hasMilestonePlan()
+	if job.Worktree != nil && job.Worktree.Run != "" && !plan {
+		return false
+	}
+	if job.Type == "REVIEW" && !plan {
 		var definition struct {
+			Candidate *milestoneReviewOrder `json:"milestone_review_candidate"`
+			Order     *struct {
+				Run string `json:"run"`
+			} `json:"milestone_review_order"`
 			Environment int    `json:"review_environment"`
 			Base        string `json:"review_base"`
 			Expected    string `json:"expected_candidate"`
@@ -134,18 +150,21 @@ func (job assignment) valid() bool {
 			} `json:"review_snapshot"`
 		}
 		if json.Unmarshal(job.Definition, &definition) != nil || definition.Expected != job.ExpectedCandidate ||
+			!reflect.DeepEqual(definition.Candidate, job.MilestoneReview) ||
+			(definition.Order != nil) != (job.MilestoneReview != nil) ||
+			definition.Order != nil && definition.Order.Run != job.MilestoneReview.Run ||
 			(job.ReviewEnvironment && (definition.Environment != 1 || definition.Snapshot == nil || job.Worktree == nil || definition.Base != job.Worktree.Base || definition.Snapshot.Revision != job.Worktree.Revision)) ||
 			(!job.ReviewEnvironment && definition.Environment != 0) {
 			return false
 		}
-	} else if job.ReviewEnvironment {
+	} else if job.ReviewEnvironment && job.Type != "REVIEW" {
 		return false
 	}
 	if job.Type == "CODE" {
 		if !job.validCodeBinding() {
 			return false
 		}
-	} else if !job.ReviewEnvironment && job.ExpectedCandidate != "" {
+	} else if !job.privateExport() && job.ExpectedCandidate != "" {
 		return false
 	}
 	if !uuidPattern.MatchString(job.ID) || job.ID != strings.ToLower(job.ID) ||
@@ -158,11 +177,12 @@ func (job assignment) valid() bool {
 	switch job.Type {
 	case "HELPER":
 		return job.Test == nil && job.Profile == nil && job.Worktree == nil && len(job.Definition) == 0 && (job.Executor == "shell" || ai)
-	case "CODE", "REVIEW":
+	case "CODE", "REVIEW", "VALIDATE":
 		return ai && len(job.Definition) > 0 && job.Definition[0] == '{' &&
 			job.validDevelopmentDirectory() &&
 			(job.Test == nil || (job.Profile != nil && *job.Profile == "isolated-tests" &&
-				uuidPattern.MatchString(job.Test.Workspace) && job.Test.Version > 0 && job.Test.Revision == job.Worktree.Revision))
+				uuidPattern.MatchString(job.Test.Workspace) && job.Test.Version > 0 &&
+				job.Test.Revision == job.Worktree.Revision && job.Test.Run == job.Worktree.Run))
 	default:
 		return false
 	}
@@ -176,6 +196,7 @@ type event struct {
 }
 
 type jobAgent struct {
+	lastTest           *atomic.Pointer[testEvidence]
 	ollama             *atomic.Pointer[executorCapability]
 	claudeStatus       *atomic.Pointer[string]
 	quotas             *quotaReadings
@@ -195,8 +216,31 @@ type reportResponse struct {
 	legacyFieldRejection bool
 }
 
+// Journal and HTTPS bodies carry JSON, never HTML. Escaping each shell
+// operator as six bytes in both result and transcript can exceed 1 MiB.
+func agentJSON(value any) ([]byte, error) {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	err := encoder.Encode(value)
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), err
+}
+
 func (a jobAgent) reportStatus(ctx context.Context, payload any) reportResponse {
 	body, err := json.Marshal(payload)
+	return a.reportEncoded(ctx, body, err)
+}
+
+func (a jobAgent) finishedStatus(ctx context.Context, meta event, result jobResult) reportResponse {
+	payload := finishedReport(meta, result)
+	if len(result.PackageCommands) == 0 {
+		return a.reportStatus(ctx, payload)
+	}
+	body, err := agentJSON(payload)
+	return a.reportEncoded(ctx, body, err)
+}
+
+func (a jobAgent) reportEncoded(ctx context.Context, body []byte, err error) reportResponse {
 	if err != nil {
 		return reportResponse{}
 	}
@@ -279,6 +323,19 @@ func (a jobAgent) reportResult(ctx context.Context, dir string, job assignment, 
 	if response.status != http.StatusNoContent {
 		return
 	}
+	if a.lastTest != nil && !result.Cancelled && result.ExitCode != nil &&
+		!slices.ContainsFunc(result.ReviewDiagnostics, reviewDiagnostic.withholdsEvidence) {
+		var test testEvidence
+		if loadRecord(dir, "last-test.json", &test) == nil &&
+			(test.Version == 2 || *result.ExitCode != 124 && *result.ExitCode != 125) && test.Role == job.Type && test.Executor == job.Executor && !test.Finished.After(time.Now()) {
+			for {
+				old := a.lastTest.Load()
+				if old != nil && !old.Finished.Before(test.Finished) || a.lastTest.CompareAndSwap(old, &test) {
+					break
+				}
+			}
+		}
+	}
 	if job.Executor == "codex" {
 		a.codex.record(result)
 	}
@@ -296,7 +353,7 @@ func (a jobAgent) reportResult(ctx context.Context, dir string, job assignment, 
 }
 
 func (a jobAgent) reportFinished(ctx context.Context, meta event, job assignment, result jobResult) reportResponse {
-	response := a.reportStatus(ctx, finishedReport(meta, result))
+	response := a.finishedStatus(ctx, meta, result)
 	if (job.Type != "CODE" && job.Type != "REVIEW") ||
 		(result.ReviewCandidate != "" && slices.ContainsFunc(result.ReviewDiagnostics, reviewDiagnostic.withholdsEvidence)) {
 		return response
@@ -304,15 +361,19 @@ func (a jobAgent) reportFinished(ctx context.Context, meta event, job assignment
 
 	response, result = a.retryLegacyFinished(ctx, meta, job, result, response)
 	if response.status != http.StatusRequestEntityTooLarge || ctx.Err() != nil ||
-		(result.TurnEvidence == nil && result.StrictReview == nil) {
+		(result.TurnEvidence == nil && (result.StrictReview == nil || job.StrictReview != "")) {
 		return response
 	}
 
 	// Allow one size retry without the older optional evidence fields.
 	// Any diagnostic omission must come from the separate legacy 400 path.
 	result.TurnEvidence = nil
-	result.StrictReview = nil
-	response = a.reportStatus(ctx, finishedReport(meta, result))
+	// A server which ordered strict evidence must receive that exact receipt,
+	// including on a replay after a lost response.
+	if job.StrictReview == "" {
+		result.StrictReview = nil
+	}
+	response = a.finishedStatus(ctx, meta, result)
 	response, _ = a.retryLegacyFinished(ctx, meta, job, result, response)
 	return response
 }
@@ -331,7 +392,7 @@ func (a jobAgent) retryLegacyFinished(ctx context.Context, meta event, job assig
 	if job.Type == "REVIEW" && result.OutputCount != nil && len(result.ReviewDiagnostics) != 0 {
 		available |= diagnostics
 	}
-	if job.Type == "REVIEW" && result.StrictReview != nil {
+	if job.Type == "REVIEW" && job.StrictReview == "" && result.StrictReview != nil {
 		available |= strict
 	}
 	if result.TurnEvidence != nil {
@@ -368,7 +429,7 @@ func (a jobAgent) retryLegacyFinished(ctx context.Context, meta event, job assig
 		if omit&turns != 0 {
 			fallback.TurnEvidence = nil
 		}
-		response = a.reportStatus(ctx, finishedReport(meta, fallback))
+		response = a.finishedStatus(ctx, meta, fallback)
 		sent = fallback
 	}
 	return response, sent
@@ -460,8 +521,11 @@ func (a jobAgent) transfer(ctx context.Context, dir string, job assignment, done
 		}
 		return true
 	}
+	var lastAccess, lastCandidate string
 	var started string
 	for {
+		a.transferEnvironmentAccess(ctx, dir, job, &lastAccess)
+		a.transferCandidate(ctx, dir, job, &lastCandidate)
 		err := loadRecord(dir, "start.json", &started)
 		if err == nil {
 			break
@@ -523,8 +587,16 @@ func (a jobAgent) transfer(ctx context.Context, dir string, job assignment, done
 		lastContext = reading.Sequence
 		return true
 	}
+	var lastDraft string
+	drafts := job.supportsReviewDrafts()
+	liveValidation := job.Type == "VALIDATE" && !job.hasMilestonePlan()
 	for sequence := 1; ctx.Err() == nil; {
 		transferContext(nil)
+		a.transferEnvironmentAccess(ctx, dir, job, &lastAccess)
+		a.transferCandidate(ctx, dir, job, &lastCandidate)
+		if (drafts && lastContext > 0) || liveValidation {
+			a.transferDraft(ctx, dir, job, &lastDraft)
+		}
 		if job.Test != nil {
 			var binding isolatedBinding
 			var decision int
@@ -629,9 +701,10 @@ func (a jobAgent) launch(ctx context.Context, dir string, job assignment, launch
 	}
 	request := struct {
 		event
-		LaunchID string           `json:"launch_id"`
-		Binding  *executorBinding `json:"executor_binding,omitempty"`
-	}{event{a.id, job.ID, job.ExecutionID, "launch"}, launch, job.Binding}
+		LaunchID    string           `json:"launch_id"`
+		Binding     *executorBinding `json:"executor_binding,omitempty"`
+		Environment json.RawMessage  `json:"test_environment,omitempty"`
+	}{event{a.id, job.ID, job.ExecutionID, "launch"}, launch, job.Binding, job.TestEnvironment}
 	status := a.reportStatus(ctx, request).status
 	done := make(chan struct{})
 	switch {
@@ -732,13 +805,23 @@ func (a jobAgent) recoverReports(ctx context.Context, workers *sync.WaitGroup) e
 		}
 		var launch string
 		launchErr := loadRecord(dir, "launch.json", &launch)
-		if errors.Is(launchErr, os.ErrNotExist) && job.codePackage() != nil && onlySpoolRecords(dir, "order.json", "cancel.json") {
+		// Only a pristine journal proves that no supervisor could have
+		// started. Reacquire server authorization for the exact order. Once
+		// spawn.json exists only report recovery is permitted.
+		plan := job.hasMilestonePlan()
+		if (job.privateExport() || plan) && missing(filepath.Join(dir, "spawn.json")) &&
+			missing(filepath.Join(dir, "result.json")) && (!job.authorizedFor(a.id) || !job.assignmentIntact()) {
+			log.Print("Recovery refused a foreign or changed assignment")
+			continue
+		}
+		replayLaunch := plan || job.codePackage() != nil || job.privateExport()
+		if errors.Is(launchErr, os.ErrNotExist) && replayLaunch && onlySpoolRecords(dir, "order.json", "cancel.json") {
 			workers.Go(func() { a.execute(ctx, dir, job) })
 			continue
 		}
 		if launchErr == nil {
 			if missing(filepath.Join(dir, "spawn.json")) && onlySpoolRecords(dir, "order.json", "launch.json", "cancel.json", "no-spawn.json") {
-				if job.codePackage() != nil && missing(filepath.Join(dir, "no-spawn.json")) {
+				if replayLaunch && missing(filepath.Join(dir, "no-spawn.json")) {
 					workers.Go(func() { a.launch(ctx, dir, job, launch) })
 					continue
 				}
@@ -789,6 +872,7 @@ func post(ctx context.Context, client *http.Client, endpoint, token string, payl
 }
 
 type pullReply struct {
+	TestProbe          *workspaceChallenge `json:"test_probe"`
 	StoragePaths       []string            `json:"storage_paths"`
 	GitOperation       *gitAssignment      `json:"git_operation"`
 	Order              json.RawMessage     `json:"job"`
@@ -805,13 +889,17 @@ func decodeReply(response *http.Response, acceptJobs bool) (pullReply, error) {
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxCodeOrder+1))
 	if err != nil || len(data) > maxCodeOrder || json.Unmarshal(data, &reply) != nil ||
 		(len(reply.Order) > 0 && json.Unmarshal(reply.Order, &reply.Job) != nil) ||
+		((reply.Job.Type == "VALIDATE" || reply.Job.hasMilestonePlan()) && jsonv2.Unmarshal(reply.Order, &assignment{}, jsonv2.RejectUnknownMembers(true)) != nil) ||
 		(len(data) > maxControlReply && reply.Job.ID == "" && (reply.GitOperation == nil || reply.GitOperation.Acceptance == nil)) ||
 		(reply.Job.ID != "" && (!acceptJobs || !reply.Job.valid())) ||
 		(reply.GitOperation != nil && !reply.GitOperation.valid()) ||
 		(reply.WorkspacePathCheck != nil && !reply.WorkspacePathCheck.valid()) ||
 		(reply.ProjectExport != nil && !reply.ProjectExport.valid()) ||
 		(reply.ProjectImport != nil && !reply.ProjectImport.valid()) ||
-		(reply.Job.ID == "" && len(reply.Cancellations) == 0 && len(reply.StdoutCleanups) == 0 && reply.GitOperation == nil && reply.StoragePaths == nil && reply.WorkspacePathCheck == nil && reply.ProjectExport == nil && reply.ProjectImport == nil) || len(reply.StoragePaths) > 20 {
+		(reply.TestProbe == nil && reply.Job.ID == "" && len(reply.Cancellations) == 0 && len(reply.StdoutCleanups) == 0 && reply.GitOperation == nil && reply.StoragePaths == nil && reply.WorkspacePathCheck == nil && reply.ProjectExport == nil && reply.ProjectImport == nil) || len(reply.StoragePaths) > 20 {
+		if reply.Job.Type == "VALIDATE" {
+			return pullReply{}, errors.New("invalid VALIDATE assignment or incompatible VALIDATE executor contract v1")
+		}
 		return pullReply{}, errors.New("invalid HELPER pull response")
 	}
 	for _, request := range reply.Cancellations {

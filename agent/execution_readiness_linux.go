@@ -29,10 +29,11 @@ type executionProbe struct {
 var codexExecutionProfiles = []executionProfile{
 	{"CODE", "restricted"}, {"CODE", "isolated-tests"}, {"CODE", "development"}, {"CODE", "development-db"},
 	{"REVIEW", "restricted"}, {"REVIEW", "isolated-tests"}, {"REVIEW", "development-review"}, {"REVIEW", "administrative-review"},
+	{"VALIDATE", "restricted"},
 }
 
 func (job assignment) executionReadinessApplies() bool {
-	return job.Executor == "codex" && (job.Type == "CODE" || job.Type == "REVIEW")
+	return job.Executor == "codex" && (job.Type == "CODE" || job.Type == "REVIEW" || job.Type == "VALIDATE")
 }
 
 func (job assignment) readinessFailure(code, failure string) *jobResult {
@@ -85,10 +86,14 @@ func executionConfig(failure string) string {
 	}
 }
 
-func executionSandbox(launch *codexLaunch, marker, comparisonHash string, inaccessible ...string) (string, string, *os.ProcessState) {
+func executionSandbox(launch *codexLaunch, marker string, review *reviewCopy, inaccessible ...string) (string, string, *os.ProcessState) {
 	var stderr bytes.Buffer
-	reason, status := checkDevelopmentSandbox(launch.binary, launch.directory, launch.env, launch.policy,
-		&limitedBuffer{buffer: &stderr, limit: 16 << 10}, marker, comparisonHash, inaccessible...)
+	comparisonHash := ""
+	if review != nil {
+		comparisonHash = review.comparisonHash
+	}
+	reason, status := checkSandboxAccess(launch.binary, launch.directory, launch.env, launch.policy,
+		&limitedBuffer{buffer: &stderr, limit: 16 << 10}, marker, comparisonHash, launch.scratch, review.checkpointMountProbe(), inaccessible...)
 	code := sandboxProbeCode(reason, stderr.String(), reason != "" && appArmorUsernsRestricted())
 	if reason == "" && code != "" {
 		reason = "cli_sandbox_incomplete"
@@ -145,12 +150,35 @@ func sandboxProbeCode(reason, stderr string, appArmorRestricted bool) string {
 }
 
 func testEnvironmentCode(report testPreflightReport) string {
+	switch report.Reason {
+	case "profile_inaccessible", "filesystem_unavailable":
+		return "workspace_inaccessible"
+	case "candidate_changed":
+		return "binding_changed"
+	case "runner_unavailable":
+		return "runner_unavailable"
+	}
 	for _, item := range report.Items {
+		if item.Kind == "isolation" && item.Status != "ready" {
+			if item.Reason == "bwrap_missing" {
+				return "sandbox_bwrap_failed"
+			}
+			return "sandbox_userns_denied"
+		}
 		if !item.Mandatory || item.Status == "ready" || item.Status == "notice" {
 			continue
 		}
 		if item.Kind == "runtime" && item.Name == "chromium" && item.Reason != "runtime_unverified" {
 			return "browser_unavailable"
+		}
+		if item.Kind == "cache" {
+			return "cache_unavailable"
+		}
+		if item.Kind == "fixture" {
+			return "fixture_unavailable"
+		}
+		if item.Kind == "runtime" && item.Reason != "runtime_unverified" {
+			return "runtime_unavailable"
 		}
 		if item.Kind == "npm" && (item.Reason == "registry_not_allowed" || item.Reason == "cache_missing") {
 			return "registry_or_cache"
@@ -180,10 +208,10 @@ func probeExecutionProfile(ctx context.Context, spool, broker string, profile ex
 	workspace, scratch := filepath.Join(root, "candidate"), ""
 	job := assignment{Executor: "codex", Type: profile.Role, Profile: &profile.Profile,
 		Worktree: &codeWorktree{Repository: filepath.Join(root, "repository")}, ReviewEnvironment: profile.Role == "REVIEW"}
-	if job.ReviewEnvironment {
+	if job.privateExport() {
 		workspace = filepath.Join(root, "export", "candidate")
 		scratch = filepath.Join(root, "scratch")
-	} else if strings.HasPrefix(profile.Profile, "development") {
+	} else {
 		scratch = filepath.Join(root, "scratch")
 	}
 	job.Directory, launch.directory = workspace, workspace
@@ -192,7 +220,7 @@ func probeExecutionProfile(ctx context.Context, spool, broker string, profile ex
 			return "sandbox_probe_failed"
 		}
 	}
-	if !job.ReviewEnvironment {
+	if !job.privateExport() {
 		for _, name := range []string{".git", ".codex", ".agents"} {
 			if os.Mkdir(filepath.Join(workspace, name), 0700) != nil {
 				return "sandbox_probe_failed"
@@ -211,6 +239,7 @@ func probeExecutionProfile(ctx context.Context, spool, broker string, profile ex
 	}
 	launch.policy = permissionArgs(developmentFilesystem(job), false)
 	if scratch != "" {
+		launch.scratch = scratch
 		launch.policy = developmentJobPolicy(job, scratch, spool)
 	}
 	var requiresLogin bool
@@ -223,7 +252,7 @@ func probeExecutionProfile(ctx context.Context, spool, broker string, profile ex
 	}
 	canary.Close()
 	defer os.Remove(canary.Name())
-	code, _, _ := executionSandbox(&launch, canary.Name(), "", filepath.Join(launch.home, "config.toml"))
+	code, _, _ := executionSandbox(&launch, canary.Name(), nil, filepath.Join(launch.home, "config.toml"))
 	if code != "" || ctx.Err() != nil {
 		return code
 	}

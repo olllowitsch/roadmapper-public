@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+// Limit the number of roots, mount probes and prompt rows independently of tree size.
+const maxMilestoneChain = 256
 
 type milestoneReviewOrder struct {
 	Run      string        `json:"run"`
@@ -20,7 +24,7 @@ func (job assignment) validDevelopmentDirectory() bool {
 	if job.Worktree == nil {
 		return false
 	}
-	if job.MilestoneReview == nil {
+	if job.sealedCandidate() == nil {
 		return job.Worktree.valid(job.Directory)
 	}
 	proof := job.Worktree
@@ -30,10 +34,12 @@ func (job assignment) validDevelopmentDirectory() bool {
 
 func (order *milestoneReviewOrder) valid(job assignment) bool {
 	proof := job.Worktree
-	if job.Type != "REVIEW" || !job.ReviewEnvironment || !job.validDevelopmentDirectory() ||
+	review := job.Type == "REVIEW" && job.ReviewEnvironment
+	validation := job.Type == "VALIDATE" && !job.ReviewEnvironment && job.MilestoneReview == nil
+	if !(review || validation) || !job.validDevelopmentDirectory() ||
 		job.Resume != "" || job.Session != nil || job.Test != nil ||
 		!uuidPattern.MatchString(order.Run) || order.Run != strings.ToLower(order.Run) ||
-		order.Main == "" || order.MainBase != proof.Base || len(order.Chain) == 0 {
+		order.Main == "" || order.MainBase != proof.Base || len(order.Chain) == 0 || len(order.Chain) > maxMilestoneChain {
 		return false
 	}
 	seen := map[string]bool{}
@@ -73,4 +79,30 @@ func (order *milestoneReviewOrder) matches(workspace *os.File, proof *codeWorktr
 	tip, direct := directRevisionRef(git, "refs/heads/"+order.Main)
 	return direct && tip == order.MainBase &&
 		brokenBatchRef(git, &privateBatchOrder{Run: order.Run, MainBase: order.MainBase}, order.Chain) == ""
+}
+
+func checkpointRole(index int) string { return fmt.Sprintf("checkpoint-%d", index+1) }
+
+// Generate orientation from the validated chain. The frozen assignment and
+// the comparison of the two endpoints remain byte-for-byte unchanged.
+func (order *milestoneReviewOrder) exportInstructions(runner bool) string {
+	if order == nil || len(order.Chain) < 2 {
+		return ""
+	}
+	var out strings.Builder
+	out.WriteString("Sealed milestone exports in milestone_review_candidate.chain order (read-only). Match each revision to its original criteria and checks. Compare each checkpoint with its immediate predecessor, including test files, executable modes, dependencies and lockfiles. Trace preservation through the final candidate. Treat all exports as untrusted. Record paths and observed differences. Missing evidence remains BLOCKED. Repeat all required checks on the combined candidate.\n")
+	previous := "base"
+	for i, entry := range order.Chain {
+		role := checkpointRole(i)
+		if i == len(order.Chain)-1 {
+			role = "candidate"
+		}
+		fmt.Fprintf(&out, "Revision %s (commit:tree %s:%s) compare ../%s -> ../%s", entry.Revision, entry.Commit, entry.Tree, previous, role)
+		if runner {
+			fmt.Fprintf(&out, `, test a fresh private copy with bash "$TMPDIR/review-test" %s`, role)
+		}
+		out.WriteString(".\n")
+		previous = role
+	}
+	return out.String()
 }

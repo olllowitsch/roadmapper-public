@@ -1,10 +1,10 @@
-# M50.50 · Sicherung, Wiederherstellung und Release-Rollback
+# V4.0.0 · Sicherung und Wiederherstellung
 
-Die Werkzeuge verwenden das reservierte M50.20/M50.30-Layout unter Ubuntu 26.04 auf amd64 mit Schema 061. Unterstützt sind `dedicated/nginx_private` und `shared/nginx_existing`, bei Shared auch mit `roadmapper-local-agent.service`. Die Profilgrenzen gelten für den lokalen Controller sowie den in seiner Reservierung eingetragenen Agent. Die V1-Installation mit eigener Proxy- und Agent-Release-Struktur verwendet weiterhin ihre V1-Werkzeuge.
+Die Werkzeuge unterstützen ausschließlich die verwaltete Installation von Roadmapper 4.0.0 mit Schema 076 auf Ubuntu 26.04 amd64. Die Profile `dedicated/nginx_private` und `shared/nginx_existing` umfassen den lokalen Controller sowie den in seiner Reservierung eingetragenen Agenten, auf einem Shared Host auch `roadmapper-local-agent.service`. Vor dem Restore auf einem getrennten freien Ziel dasselbe Release, die Archivherkunft und die Prüfsumme nachweisen.
 
 ## Paket vorbereiten
 
-Mit dem geprüften Launcher recovery ausführen und ins ausgegebene Verzeichnis wechseln. Das ursprüngliche Installationsarchiv samt verifizierter Prüfsumme getrennt aufbewahren.
+In der vorbereiteten Root-Shell mit dem geprüften Launcher `rm_release recovery` ausführen und ins ausgegebene Verzeichnis wechseln. Das ursprüngliche Installationsarchiv samt verifizierter Prüfsumme getrennt aufbewahren.
 
 ## Standalone-Sicherung
 
@@ -18,9 +18,9 @@ ansible/recovery-local.sh retention /mnt/roadmapper-backups 30
 
 `owned` ist die ausdrückliche Zuordnung von Zertifikat und privatem Schlüssel zur einzelnen Installation. Beide Dateien müssen dann reguläre, kanonische, root-kontrollierte Dateien sein. Shared-PKI, Symlink-basierte ACME-Verzeichnisse oder extern verwaltete TLS-Dateien mit `--tls-scope external` behandeln und auf dem Ziel separat bereitstellen. Origin, Listener, Site-Definition und die installierte Agent-CA bleiben im Archiv. Der effektive MCP-Verifier unter `/etc/roadmapper` oder `/var/lib/roadmapper/state` wird automatisch geprüft und gesichert. Für eine separate Roadmapper-eigene Verifier-Datei den exakten Pfad mit `--mcp-verifier /pfad/zur/mcp.sha256` angeben. Der Client-Bearer verbleibt in der Verwaltung seines Inhabers.
 
-Der Helper schließt die Web-Ingress-Unit und den dedizierten Proxy, prüft spät eingereihte Arbeit und stoppt anschließend den lokalen Agent. Offene Jobs, Git-/Abnahme-/Release-Aufgaben, ausstehende Bereinigungen, unbestätigte Spool-Einträge, verbliebene Prozesse, DB-Clients und Replikationszustand führen zur Ablehnung. Die Startsperren, die eigene DB-Verbindungssperre und der Spool-Lock decken die Kopierphase ab. Andere Nginx-Sites und fremde Units bleiben in Betrieb. Zwei Dateibaum- und Tabellenvergleiche erkennen Änderungen während der Sicherung. Ein Custom-Dump der reservierten DB, Git-Objekte, Refs, Worktree-Index und Arbeitsdateien einschließlich ruhender aktiver Revisionen, lokale Spools und Konfiguration bilden ein Tar-Archiv mit Manifest und Komponenten-SHA-256. Der Helper verifiziert den veröffentlichten Inhalt und meldet den äußeren SHA-256. Anmeldesitzungen werden aus Sicherheitsgründen beim Restore neu aufgebaut.
+Der Helper schließt die Web-Ingress-Unit und den dedizierten Proxy, prüft spät eingereihte Arbeit und stoppt anschließend den lokalen Agent. Offene Jobs, Git-/Abnahme-/Release-Aufgaben, ausstehende Bereinigungen, unbestätigte Spool-Einträge, verbliebene Prozesse, DB-Clients und Replikationszustand führen zur Ablehnung. Die Startsperren, die eigene DB-Verbindungssperre und der Spool-Lock decken die Kopierphase ab. Andere Nginx-Sites und fremde Units bleiben in Betrieb. Zwei Dateibaum- und Tabellenvergleiche erkennen Änderungen während der Sicherung. Ein Custom-Dump der reservierten DB, Git-Objekte, Refs, Worktree-Index und Arbeitsdateien einschließlich ruhender aktiver Revisionen, lokale Spools und Konfiguration bilden ein Tar-Archiv mit Manifest und Komponenten-SHA-256. Der Helper verifiziert den veröffentlichten Inhalt und meldet den äußeren SHA-256. Sitzungen und offene oder bestätigte MCP-Anfragen werden nicht übernommen. Nach dem Restore neu anmelden und Anfragen neu stellen. Offene Milestone-Läufe vor der V4-Sicherung abschließen. Auch pausierte Läufe können noch eigene Worktrees belegen.
 
-Die Agent-Grenze folgt der registrierten Identität und dem reservierten lokalen Workspace-Root. Der Manifestauszug nennt IDs externer Agents, Workspaces und Revisionen. Deren DB-Historie ist enthalten. Dateien außerhalb des lokalen Roots, fremde Datenbanken, fremde Nginx-Dateien, systemweite Zugangsdaten, separate Secret Stores und die historische Sammlung von Update-Dumps liegen außerhalb dieses Backups. Externe Git-Lifecycles und Agent-Spools benötigen einen eigenen abgestimmten Sicherungspunkt. Ein einzelnes Archiv begründet keine hostübergreifende Quieszenz. Spezialdateien, fremde Mounts, externe Git-Abhängigkeiten, ACLs und nicht unterstützte Links führen zum Abbruch. Ruhezustand und freier Platz sind vor großen Backups einzuplanen.
+Die Agent-Grenze folgt der registrierten Identität und dem reservierten lokalen Workspace-Root. Der Manifestauszug nennt IDs externer Agenten, Workspaces und Revisionen. Deren DB-Historie ist enthalten. Dateien außerhalb des lokalen Roots, fremde Datenbanken, fremde Nginx-Dateien, systemweite Zugangsdaten und separate Secret Stores liegen außerhalb dieses Backups. Externe Git-Lifecycles und Agent-Spools benötigen einen eigenen abgestimmten Sicherungspunkt. Auf jedem beteiligten Host Schreibzugriffe während der Sicherung aussetzen. Spezialdateien, fremde Mounts, externe Git-Abhängigkeiten, ACLs und nicht unterstützte Links führen zum Abbruch. Ruhezustand und freier Platz sind vor großen Backups einzuplanen.
 
 Für automatische Auswahl durch die Retention das Backup mit `--retention-managed` erstellen. Retention prüft die Komponenten und ihre Quellidentitäten. Das jüngste passende Archiv bleibt erhalten. Der Zeitabstand wird zum jüngsten verifizierten Archiv gemessen. Erst `retention … 30 --apply` entfernt fällige explizit verwaltete Archive.
 
@@ -73,23 +73,9 @@ ansible/recovery-local.sh activate --confirm "$activation"
 
 Die Aktivierung prüft Zielidentität, unveränderte Historie und Agent-Konfiguration, lädt die restaurierten Units und gegebenenfalls die eigene Shared-Site, öffnet die DB und wartet auf HTTPS, Loopback-Login und einen neu authentifizierten Heartbeat derselben UUID. Für eine praktische Endprüfung mit dem eigenen Operator-Passwort anmelden, Git-Refs und Dateihashes vergleichen, einen Shell-HELPER in einem separaten Testprojekt ausführen und dessen Job-ID, Exit 0 und Ausgabe nachweisen. Beim nativen MCP mit dem separat verwalteten Bearer initialisieren und `list_projects` abfragen. Ohne Bearer HTTP 401 prüfen. Aktivierte Units werden bei Bedarf durch einen ausdrücklich autorisierten Betreiberaufruf dauerhaft enabled.
 
-## Kompatibler Release-Rollback
-
-Den aktiven V3.0.0-Update-Payload und den separat bestätigten SHA des ursprünglichen internen V3-Payloads angeben. Der Ausgangspayload muss lokal vorhanden und bytegleich mit dem Original sein. Beide Releases und die installierte DB müssen exakt Schema 061 aufweisen. V2 und ältere Schema-Stände sind ausgeschlossen. Die Wartungsprozedur sichert die eigene DB vor dem Linkwechsel, prüft die Historie erneut und aktiviert das Ziel über den vorhandenen M50.30-Mechanismus. Schema und nach dem Update erfasste Daten bleiben erhalten.
-
-```bash
-read -r -p 'Aktiver M50.30-Payload-SHA-256: ' current_sha
-read -r -p 'Absoluter Pfad zum ursprünglichen payload.tar.gz: ' original
-read -r -p 'Bestätigter SHA-256 des ursprünglichen Payloads: ' original_sha
-ansible/recovery-local.sh rollback "$current_sha" "$original" "$original_sha"
-ansible/recovery-local.sh rollback "$current_sha" "$original" "$original_sha" --apply
-```
-
-Ein Wiederholungslauf prüft das bereits aktive Ziel live ohne Neustart. Nach einem Fehler ab Linkwechsel hält das Pending-Journal weitere Läufe an. Journal, Dump-SHA, Release-Link, Reservierung, Historie, DB-Verbindungslimit und Unit-Status prüfen. Die DB wird beim Rollback nie aus einem Dump eingespielt.
-
 ## Fehler und Wiederaufnahme
 
-Stand-alone-Sicherung und Release-Rollback teilen die lokale Sperre mit der Ansible-Installation. Ein sauber beendeter Backupfehler öffnet den ursprünglichen Stand wieder und prüft dessen Heartbeat. Nach einem harten Abbruch bleibt die Quellphase in `/etc/roadmapper/update-pending.json` und im zugehörigen Journal unter `/var/lib/roadmapper/updates/` nachvollziehbar.
+Sicherung und Wiederherstellung teilen die lokale Sperre mit der Ansible-Installation. Ein sauber beendeter Backupfehler öffnet den ursprünglichen Stand wieder und prüft dessen Heartbeat. Nach einem harten Abbruch verweist `/etc/roadmapper/backup-pending.json` auf das Laufverzeichnis unter `/var/lib/roadmapper/backups/`. Das dortige Journal `backup.json` dokumentiert die Quellphase. Journal und Dienstsperren (`*roadmapper-backup.conf`) zur Klärung erhalten.
 
 Bei Fehlern während der Aktivierung sperrt der Helper die eigene DB wieder und prüft das Verbindungslimit sowie den Abfluss bestehender DB-Verbindungen. Er stoppt die bereits zum Start angeforderten eigenen Units und prüft deren Zustand. Im Shared-Profil zieht er ausschließlich die selbst exklusiv veröffentlichte Site zurück, wenn Gerät, Inode und Datei-SHA-256 übereinstimmen. Er validiert die verbleibende Nginx-Konfiguration, lädt den laufenden Nginx neu und wartet, bis der reservierte Listener wieder frei ist. Ein Reload im Shared-Profil setzt ein Wartungsfenster ohne parallele Änderungen der Nginx-Konfiguration voraus. Ein ungeprüfter oder ersetzter Pfad wird zur manuellen Untersuchung belassen.
 

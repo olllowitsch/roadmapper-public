@@ -1,4 +1,4 @@
-import { feedback } from './feedback.mjs';
+import { detailView, feedback } from './feedback.mjs';
 import type { PlanningReview, listRoadmapPlanning } from './roadmap-planner.js';
 import type { PlanningSelection } from './planning-snapshot.js';
 import type { PlanningTest } from './planning-proposals.js';
@@ -17,7 +17,7 @@ const testFields = [
 
 export function mountRoadmapPlanner(context: () => Context | undefined,
   request: <T>(project: Pick<Project, 'id'>, path: string, init?: RequestInit) => Promise<T>,
-  select: (milestone: string, checkpoint?: string, revision?: string) => void, activate: () => void) {
+  select: (milestone: string, checkpoint?: string, revision?: string) => void) {
   const dialog = document.querySelector<HTMLDialogElement>('#planning-review-dialog')!;
   const openButton = document.querySelector<HTMLButtonElement>('#planning-review-open')!;
   const form = dialog.querySelector<HTMLFormElement>('form')!;
@@ -86,10 +86,7 @@ export function mountRoadmapPlanner(context: () => Context | undefined,
       paragraph(results, `Model review · ${modelSummary.join(' · ')} · Job ${job.id}`);
       if (job.error) paragraph(results, job.error);
     }
-    const basis = document.createElement('details');
-    const summary = document.createElement('summary');
-    summary.textContent = 'Planning basis and source references';
-    basis.append(summary);
+    const { host, body: basis } = detailView('Planning basis and source references');
     paragraph(basis, run.basis_hash);
     for (const version of run.basis.versions) paragraph(basis, `Version ${version.version} · ${version.id}${version.released_at ? ' · released' : ''}`);
     for (const milestone of run.basis.milestones) paragraph(basis, `M${milestone.number} · ${milestone.title} · ${milestone.id}`);
@@ -106,7 +103,7 @@ export function mountRoadmapPlanner(context: () => Context | undefined,
       for (const item of prior.changes) paragraph(basis, `${item.id} · ${item.changed.join(', ')}`);
       for (const id of prior.removed) paragraph(basis, `${id} · left this scope`);
     }
-    results.append(basis);
+    results.append(host);
     if (run.proposals.filter(item => item.id.startsWith('R-')).length === 100)
       paragraph(results, 'Showing up to 100 rule-based proposals. Choose a narrower scope to examine more findings.');
     if (!run.proposals.length) paragraph(results, 'No proposals recorded for this review.');
@@ -139,7 +136,6 @@ export function mountRoadmapPlanner(context: () => Context | undefined,
           const label = document.createElement('label');
           const input = document.createElement('textarea');
           input.rows = 2;
-          input.maxLength = 4000;
           input.value = test[field];
           input.oninput = () => { test[field] = input.value; };
           label.append(title, input);
@@ -151,7 +147,6 @@ export function mountRoadmapPlanner(context: () => Context | undefined,
         const label = document.createElement('label');
         const input = document.createElement('textarea');
         input.rows = 2;
-        input.maxLength = 4000;
         input.value = item.recommendation;
         label.append('Adapt recommendation', input);
         card.append(label);
@@ -252,7 +247,6 @@ export function mountRoadmapPlanner(context: () => Context | undefined,
     history.replaceChildren(new Option('Choose a review', ''));
     feedback(message, '');
     updateTargets();
-    activate();
     dialog.showModal();
     const owner = selected;
     void fillHistory(owner, null).catch(error => {

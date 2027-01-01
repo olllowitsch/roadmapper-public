@@ -1,4 +1,4 @@
-import { parseExecutionReadiness, readExecutionReadiness } from './execution-readiness.js';
+import { parseLastTest, parseTestProbe, readTestProbe, parseExecutionReadiness, readExecutionReadiness } from './execution-readiness.js';
 import { capabilities } from './executors.js';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
@@ -102,15 +102,17 @@ function parseHealth(value: unknown) {
 
 export async function saveHealth(client: Client, id: string, version: string, value: unknown): Promise<void> {
   const parsed = parseHealth(value);
+  const probe = parseTestProbe(record(value).test_probe);
+  const last = parseLastTest(record(value).last_test);
   const sample = parsed.age === null ? parseHealth(null) : parsed;
   await client.query('SAVEPOINT agent_health_write');
   try {
     // Limit contention with the optional health table independently of job processing.
     await client.query("SET LOCAL lock_timeout = '50ms'; SET LOCAL statement_timeout = '250ms'");
-    if (parsed.age === null && parsed.execution_readiness.length) {
+    if (parsed.age === null && (parsed.execution_readiness.length || probe || last)) {
       await client.query(`
         INSERT INTO public.agent_health (agent_id, observed_at, disk_info, system_info) VALUES ($1, transaction_timestamp(), '[]'::jsonb,
-          jsonb_build_object('execution_readiness',$2::jsonb,'execution_received_at',transaction_timestamp(),'execution_agent_version',$3::text))
+          CASE WHEN $2::jsonb = '[]'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object('execution_readiness',$2::jsonb,'execution_received_at',transaction_timestamp(),'execution_agent_version',$3::text) END)
         ON CONFLICT (agent_id) DO UPDATE SET system_info = coalesce(agent_health.system_info, '{}'::jsonb) || EXCLUDED.system_info`,
       [id, JSON.stringify(parsed.execution_readiness), version]);
     } else await client.query(`
@@ -121,6 +123,8 @@ export async function saveHealth(client: Client, id: string, version: string, va
       ON CONFLICT (agent_id) DO UPDATE SET observed_at = EXCLUDED.observed_at, cpu_percent = EXCLUDED.cpu_percent,
         memory_total = EXCLUDED.memory_total, memory_available = EXCLUDED.memory_available,
         disk_info = EXCLUDED.disk_info, system_info = jsonb_strip_nulls(jsonb_build_object(
+          'test_probe',agent_health.system_info->'test_probe','test_received_at',agent_health.system_info->'test_received_at',
+          'test_agent_version',agent_health.system_info->'test_agent_version','last_test',agent_health.system_info->'last_test',
           'execution_readiness',agent_health.system_info->'execution_readiness',
           'execution_received_at',agent_health.system_info->'execution_received_at',
           'execution_agent_version',agent_health.system_info->'execution_agent_version')) || EXCLUDED.system_info
@@ -128,6 +132,13 @@ export async function saveHealth(client: Client, id: string, version: string, va
     [id, sample.age ?? 0, sample.cpu, sample.memory.total, sample.memory.available,
       JSON.stringify(sample.filesystems), { agent_version: version, scope: 'linux_agent_view', storage: sample.storage, codex: sample.codex,
         health_age_ms: sample.age ?? 0 }, JSON.stringify(parsed.execution_readiness), version]);
+    if (probe || last) await client.query(`
+      UPDATE public.agent_health SET system_info = coalesce(system_info,'{}'::jsonb)
+        || CASE WHEN $2::jsonb IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('test_probe',$2::jsonb,
+          'test_received_at',transaction_timestamp(),'test_agent_version',$3::text) END
+        || CASE WHEN $4::jsonb IS NULL OR system_info->'last_test'->>'finished_at' >= $4::jsonb->>'finished_at'
+          THEN '{}'::jsonb ELSE jsonb_build_object('last_test',$4::jsonb) END WHERE agent_id=$1`,
+    [id, probe ?? null, version, last ?? null]);
     await client.query('SET LOCAL statement_timeout = DEFAULT; SET LOCAL lock_timeout = DEFAULT');
   } catch {
     // A missing schema or a failed observation must leave the authenticated pull usable.
@@ -159,6 +170,7 @@ type HostRow = {
   cpu_percent: number | null; memory_total: string | null; memory_available: string | null;
   disk_info: Disk[] | null; project_host: boolean;
   codex: unknown; health_age_ms: unknown; read_at: Date;
+  test_probe: unknown; test_received_at: string | null; test_agent_version: string | null; last_test: unknown;
   execution_readiness: unknown; execution_received_at: string | null; execution_agent_version: string | null;
 };
 
@@ -170,6 +182,8 @@ export async function readHostHealth(client: Client, projectId?: string, onlyPro
       COALESCE(a.enabled AND a.last_seen_at > observation.at - interval '30 seconds', false) AS online,
       COALESCE(a.last_seen_at > observation.at - interval '30 seconds', false) AS heartbeat_fresh,
       h.observed_at, h.cpu_percent, h.memory_total, h.memory_available, h.disk_info,
+      h.system_info->'test_probe' AS test_probe, h.system_info->>'test_received_at' AS test_received_at,
+      h.system_info->>'test_agent_version' AS test_agent_version, h.system_info->'last_test' AS last_test,
       h.system_info->'execution_readiness' AS execution_readiness,
       h.system_info->>'execution_received_at' AS execution_received_at,
       h.system_info->>'execution_agent_version' AS execution_agent_version,
@@ -183,7 +197,7 @@ export async function readHostHealth(client: Client, projectId?: string, onlyPro
     WHERE NOT $2::boolean OR EXISTS (SELECT 1 FROM public.workspaces w WHERE w.project_id = $1 AND w.agent_id = a.id)
     ORDER BY a.name, a.hostname, a.id`,
   [projectId ?? null, onlyProject, observedAt ?? null]);
-  return rows.map(({ current, cpu_percent, memory_total, memory_available, disk_info, codex, health_age_ms, read_at, execution_readiness, execution_received_at, execution_agent_version, ...host }) => {
+  return rows.map(({ current, cpu_percent, memory_total, memory_available, disk_info, codex, health_age_ms, read_at, test_probe, test_received_at, test_agent_version, last_test, execution_readiness, execution_received_at, execution_agent_version, ...host }) => {
     const cpu = current ? cpu_percent : null;
     const memory = capacity(memory_total === null || !current ? null : Number(memory_total),
       memory_available === null || !current ? null : Number(memory_available));
@@ -198,9 +212,13 @@ export async function readHostHealth(client: Client, projectId?: string, onlyPro
       health_age_ms < 20_000 ? new Date(+host.observed_at + health_age_ms) : null;
     const readiness = readExecutionReadiness(execution_readiness, execution_received_at ? new Date(execution_received_at) : null,
       read_at, host.online && execution_agent_version === host.agent_version);
+    const bundle = readTestProbe(test_probe, test_received_at ? new Date(test_received_at) : null, read_at,
+      host.online && test_agent_version === host.agent_version);
+    const last = parseLastTest(last_test);
     return { ...host, executors: capabilities.safeParse(host.executors).data ?? [], current, cpu_percent: cpu, memory, disks, missing_disks, status,
       codex_readiness: readCodex(codex, receivedAt, read_at),
-      execution_readiness: { status: readiness.length ? 'Observed' as const : 'Unknown' as const, profiles: readiness } };
+      execution_readiness: { status: readiness.length || bundle ? 'Observed' as const : 'Unknown' as const, profiles: readiness,
+        ...(bundle && { test_bundle: bundle }), ...(last && Date.parse(last.finished_at) <= +read_at && { last_test: last }) } };
   });
 }
 

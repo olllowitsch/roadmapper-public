@@ -18,6 +18,7 @@ export type WorkspaceFields = {
   primary_workspace: boolean;
   code_profile?: CodexProfile;
   review_profile?: ReviewProfile;
+  correct_retries?: number | null;
 };
 
 export type Workspace = WorkspaceFields & { id: string; project_id: string };
@@ -35,7 +36,7 @@ function text(value: unknown, limit: number, label: string): string {
 }
 
 function readWorkspace(input: unknown): WorkspaceFields {
-  const keys = ['agent_id', 'name', 'working_directory', 'repository_path', 'main_branch', 'primary_workspace', 'code_profile', 'review_profile'];
+  const keys = ['agent_id', 'name', 'working_directory', 'repository_path', 'main_branch', 'primary_workspace', 'code_profile', 'review_profile', 'correct_retries'];
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
       Object.keys(input).some(key => !keys.includes(key))) {
     throw new ProjectError(400, 'Invalid workspace data.');
@@ -45,6 +46,9 @@ function readWorkspace(input: unknown): WorkspaceFields {
   if (typeof agent_id !== 'string' || typeof primary_workspace !== 'boolean') {
     throw new ProjectError(400, 'Select an agent and a valid primary setting.');
   }
+  const { correct_retries } = input as WorkspaceFields;
+  if (correct_retries != null && (!Number.isInteger(correct_retries) || correct_retries < 0 || correct_retries > 2147483647))
+    throw new ProjectError(400, 'Choose a nonnegative workspace Correct-Retries limit.');
   validateId(agent_id, 'agent');
   const directory = canonicalWorkspacePath(working_directory, 'working directory');
   const repository = repository_path === null ? null : canonicalWorkspacePath(repository_path, 'repository path');
@@ -57,7 +61,7 @@ function readWorkspace(input: unknown): WorkspaceFields {
     working_directory: directory,
     repository_path: repository,
     main_branch: main_branch === null ? null : text(main_branch, 255, 'main branch'),
-    primary_workspace,
+    primary_workspace, correct_retries,
     code_profile: 'code_profile' in input ? readCodexProfile((input as WorkspaceFields).code_profile, 'CODE') : undefined,
     review_profile: 'review_profile' in input ? readCodexProfile((input as WorkspaceFields).review_profile, 'REVIEW') : undefined,
   };
@@ -123,7 +127,8 @@ async function checkWorkspaceSave(client: Client, projectId: string, fields: Wor
       const git = await client.query<{ restarting: boolean }>(
         `SELECT g.replaces_operation_id IS NOT NULL AND g.status IN ('queued', 'dispatched', 'unclear') AS restarting
          FROM public.git_operations g WHERE g.project_id = $1 AND g.workspace_id = $2
-           AND (g.status IN ('queued', 'dispatched', 'unclear') ${acceptance})
+           AND (g.status IN ('queued', 'dispatched', 'unclear') ${acceptance}
+             OR EXISTS (SELECT FROM public.milestone_runs mr WHERE mr.operation_id=g.id AND mr.stage<>'accepted'))
            AND (g.agent_id <> $3 OR g.workspace_directory <> $4 OR g.repository_path IS DISTINCT FROM $5
              OR g.main_branch IS DISTINCT FROM $6 OR NOT $7::boolean) LIMIT 1`,
         [projectId, id, fields.agent_id, fields.working_directory, fields.repository_path, fields.main_branch, fields.primary_workspace]);
@@ -137,7 +142,7 @@ async function checkWorkspaceSave(client: Client, projectId: string, fields: Wor
       `SELECT 1 FROM public.workspaces w JOIN public.jobs j ON j.workspace_id = w.id
        WHERE w.project_id = $1 AND w.id = $2 AND j.status IN ('queued', 'running')
          AND (w.agent_id <> $3 OR w.working_directory <> $4
-           OR (j.job_type IN ('CODE', 'REVIEW') AND (w.repository_path IS DISTINCT FROM $5 OR w.main_branch IS DISTINCT FROM $6
+           OR (j.job_type IN ('CODE', 'REVIEW', 'VALIDATE') AND (w.repository_path IS DISTINCT FROM $5 OR w.main_branch IS DISTINCT FROM $6
              OR w.primary_workspace <> $7
              ${profiles ? `OR ($8::text IS NOT NULL AND w.code_profile <> $8)
                           OR ($9::text IS NOT NULL AND w.review_profile <> $9)` : ''}))) LIMIT 1`,
@@ -242,6 +247,11 @@ export async function saveWorkspace(
                    THEN review_profile ELSE 'restricted' END)` : ''}
            WHERE project_id = $1 AND id = $8 RETURNING *`, [...values, id, ...profileValues]);
       if (!rows.length) throw new ProjectError(404, 'Workspace not found.');
+      if (fields.correct_retries !== undefined) {
+        if (!('correct_retries' in rows[0])) throw new ProjectError(409, 'Workspace Correct-Retries requires migration 062.');
+        await client.query('UPDATE public.workspaces SET correct_retries=$2 WHERE id=$1', [rows[0].id,fields.correct_retries]);
+        rows[0].correct_retries = fields.correct_retries;
+      }
       if (mcp) {
         await client.query(
           `INSERT INTO public.mcp_workspace_requests (project_id, request_id, fingerprint, workspace)
@@ -260,14 +270,18 @@ export async function saveWorkspace(
   });
 }
 
+export async function requireNoWorkspaceJobs(client: Client, projectId: string, id: string) {
+  const references = await client.query(
+    'SELECT 1 FROM public.jobs WHERE project_id = $1 AND workspace_id = $2 LIMIT 1', [projectId, id]);
+  if (references.rowCount) throw new ProjectError(409, 'This workspace is referenced by job history.');
+}
+
 export function removeWorkspace(projectId: string, id: string): Promise<void> {
   validateId(projectId, 'project');
   validateId(id, 'workspace');
   return withLockedProject(projectId, async (client, project) => {
     requireWritableProject(project);
-    const references = await client.query(
-      'SELECT 1 FROM public.jobs WHERE project_id = $1 AND workspace_id = $2 LIMIT 1', [projectId, id]);
-    if (references.rowCount) throw new ProjectError(409, 'This workspace is referenced by job history.');
+    await requireNoWorkspaceJobs(client, projectId, id);
     const result = await client.query('DELETE FROM public.workspaces WHERE project_id = $1 AND id = $2', [projectId, id])
       .catch(error => {
         if (['git_operations_workspace_id_fkey', 'product_releases_workspace_id_fkey'].includes(error.constraint)) {

@@ -33,8 +33,10 @@ type reviewFile struct {
 type reviewCopy struct {
 	root, source, base, scratch, observed string
 	files, baseFiles                      map[string]reviewFile
+	checkpoints                           map[string]map[string]reviewFile
 	objects                               []string
 	comparisonHash                        string
+	acceptanceVerified                    bool
 	baseTree                              string
 	changed                               []string
 	administrativeBlocked                 bool
@@ -44,10 +46,23 @@ type reviewCopy struct {
 	// M140.40: offline npm generation and fixtures verified by the
 	// pre-model preflight for this candidate and base. Empty keeps the
 	// legacy operator cache.
-	testCache    string
-	testFixtures [][2]string
+	testJob                  *assignment
+	attempts                 map[string]packageCommand
+	finalValidation          *validationReply
+	required                 []string
+	runtimePath, testProfile string
+	environmentView          string
+	environment              *environmentSession
+	profiled                 bool
+	emptyNPM                 bool
+	resources                [][2]string
+	evidence                 func(string, int)
+	testCache                string
+	testFixtures             [][2]string
 
-	limitWatch *executionWatch // M10.70 activity of bound REVIEW tests, may be nil
+	drafts      *draftBridge
+	regressions *regressionSession
+	limitWatch  *executionWatch // M10.70 activity of bound REVIEW tests, may be nil
 }
 
 func inspectReviewFile(root *os.File, name, oid string, stop func() bool) (reviewFile, error) {
@@ -86,8 +101,23 @@ func (r *reviewCopy) git(ctx context.Context, repo string, args ...string) *exec
 }
 
 func (r *reviewCopy) unchanged(stop func() bool) bool {
-	return !r.testChanged && r.validComparison() &&
-		verifyReviewTree(r.source, r.files, stop) && verifyReviewTree(r.base, r.baseFiles, stop)
+	if r.testChanged || !r.validComparison() {
+		return false
+	}
+	for role, files := range r.exportTrees() {
+		if !verifyReviewTree(filepath.Join(filepath.Dir(r.source), role), files, stop) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *reviewCopy) exportTrees() map[string]map[string]reviewFile {
+	trees := map[string]map[string]reviewFile{"base": r.baseFiles, "candidate": r.files}
+	for role, files := range r.checkpoints {
+		trees[role] = files
+	}
+	return trees
 }
 
 func verifyReviewTree(path string, files map[string]reviewFile, stop func() bool) bool {
@@ -108,7 +138,7 @@ func verifyReviewTree(path string, files map[string]reviewFile, stop func() bool
 			return errTestInput
 		}
 		if entry.IsDir() {
-			if dirs[full] {
+			if info, err := entry.Info(); err == nil && dirs[full] && info.Mode().Perm() == 0700 {
 				return nil
 			}
 			return errTestInput
@@ -130,7 +160,19 @@ func verifyReviewTree(path string, files map[string]reviewFile, stop func() bool
 
 // Keep unreviewed content out of the repository object store even when rejecting drift.
 func matchesCorrection(workspace *os.File, dir string, job assignment) bool {
-	return job.ExpectedCandidate != "" && codeCandidate(workspace, dir, job) == job.ExpectedCandidate
+	return job.ExpectedCandidate != "" && job.matchesCodeInput(workspace, dir, job.ExpectedCandidate)
+}
+
+func (job assignment) matchesCodeInput(workspace *os.File, dir string, expected string) bool {
+	actual := codeCandidate(workspace, dir, job)
+	if expected != "" {
+		return actual == expected
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tree := gitValue(func(args ...string) *exec.Cmd { return gitCommand(ctx, job.Directory, args...) },
+		"rev-parse", job.Worktree.Base+"^{tree}")
+	return tree != "" && actual == job.Worktree.Base+":"+tree
 }
 
 func codeCandidate(workspace *os.File, dir string, job assignment) string {
@@ -149,17 +191,13 @@ func codeSessionCandidate(workspace *os.File, dir string, job assignment, change
 		return "", nil
 	}
 	defer os.RemoveAll(objects)
-	admin := filepath.Join(job.Worktree.Repository, ".git", "worktrees", filepath.Base(job.Directory))
-	head, tree, _, detail := candidateTreesWithObjects(ctx, nil, job.Directory, admin, dir, gitAssignment{}, candidateObjects(job, objects))
-	opened, openErr := workspace.Stat()
-	current, statErr := os.Lstat(job.Directory)
-	if detail != "" || openErr != nil || statErr != nil || !os.SameFile(opened, current) ||
-		len(head) != len(job.Worktree.Base) || len(tree) != len(head) ||
-		gitCommand(ctx, job.Directory, "--git-dir="+admin, "merge-base", "--is-ancestor", job.Worktree.Base, head).Run() != nil {
+	head, tree := stagedCodeTree(ctx, workspace, dir, job, objects)
+	if tree == "" {
 		return "", nil
 	}
 	var paths []string
 	if changes {
+		admin := filepath.Join(job.Worktree.Repository, ".git", "worktrees", filepath.Base(job.Directory))
 		cmd := gitCommand(ctx, job.Directory, "--git-dir="+admin, "diff-tree", "--no-commit-id", "--no-renames", "-r", "--name-only", "-z", job.Worktree.Base, tree)
 		cmd.Env = append(cmd.Env, candidateObjects(job, objects)...)
 		names, err := cmd.Output()
@@ -174,15 +212,37 @@ func codeSessionCandidate(workspace *os.File, dir string, job assignment, change
 	return head + ":" + tree, paths
 }
 
+// Use the very same private index and object store for CODE observations
+// and for materializing the inputs of a common test.
+func stagedCodeTree(ctx context.Context, workspace *os.File, dir string, job assignment, objects string) (string, string) {
+	admin := filepath.Join(job.Worktree.Repository, ".git", "worktrees", filepath.Base(job.Directory))
+	head, tree, _, detail := candidateTreesWithObjects(ctx, nil, job.Directory, admin, dir, gitAssignment{}, candidateObjects(job, objects))
+	opened, openErr := workspace.Stat()
+	current, statErr := os.Lstat(job.Directory)
+	if detail != "" || openErr != nil || statErr != nil || !os.SameFile(opened, current) ||
+		len(head) != len(job.Worktree.Base) || len(tree) != len(head) ||
+		gitCommand(ctx, job.Directory, "--git-dir="+admin, "merge-base", "--is-ancestor", job.Worktree.Base, head).Run() != nil {
+		return "", ""
+	}
+	return head, tree
+}
+
 func candidateObjects(job assignment, objects string) []string {
 	return []string{"GIT_OBJECT_DIRECTORY=" + objects, "GIT_ALTERNATE_OBJECT_DIRECTORIES=" + strconv.Quote(filepath.Join(job.Worktree.Repository, ".git", "objects"))}
 }
 
 func prepareReview(workspace *os.File, dir string, job assignment, cancelled func() bool) (*reviewCopy, error) {
+	if !job.valid() {
+		return nil, errTestInput
+	}
+	return prepareBoundExport(workspace, dir, job, cancelled)
+}
+
+func prepareBoundExport(workspace *os.File, dir string, job assignment, cancelled func() bool) (*reviewCopy, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	stop := func() bool { return cancelled() || ctx.Err() != nil }
-	if job.Type != "REVIEW" || !job.ReviewEnvironment || !job.valid() ||
+	if !job.privateExport() || !job.validDevelopmentDirectory() ||
 		!developmentMountsSafe([]string{job.Directory, filepath.Join(job.Worktree.Repository, ".git")}) {
 		return nil, errTestInput
 	}
@@ -203,11 +263,11 @@ func prepareReview(workspace *os.File, dir string, job assignment, cancelled fun
 	}
 	// Keep even unreachable blobs and trees out of the original object store.
 	r.objects = candidateObjects(job, objects)
-	if order := job.MilestoneReview; order != nil {
-		last := order.Chain[len(order.Chain)-1]
-		if !order.matches(workspace, job.Worktree) {
+	if order := job.sealedCandidate(); order != nil {
+		if !order.valid(job) || !order.matches(workspace, job.Worktree) {
 			return nil, fmt.Errorf("private milestone refs differ from the approved chain: %w", errTestInput)
 		}
+		last := order.Chain[len(order.Chain)-1]
 		r.observed = last.Commit + ":" + last.Tree
 		// The sealed target tree includes Roadmapper's generated acceptance export.
 		if err := r.export(ctx, job, last.Commit, last.Tree, stop); err != nil {
@@ -238,7 +298,7 @@ func prepareReview(workspace *os.File, dir string, job assignment, cancelled fun
 		data, err := io.ReadAll(io.LimitReader(marker, 4097))
 		return err == nil && len(data) <= 4096 && strings.TrimSuffix(string(data), "\n") == "gitdir: "+admin &&
 			gitValue(git, "rev-parse", "--path-format=absolute", "--git-common-dir") == filepath.Join(job.Worktree.Repository, ".git") &&
-			gitValue(git, "symbolic-ref", "--quiet", "HEAD") == "refs/heads/roadmapper/"+job.Worktree.Revision
+			gitValue(git, "symbolic-ref", "--quiet", "HEAD") == job.Worktree.branch()
 	}
 	if !bound() {
 		return nil, errTestInput
@@ -294,7 +354,7 @@ func finishReviewExport(dir string, result *jobResult, process *os.ProcessState)
 	diagnostic := reviewDiagnostic{Source: "exports", Kind: "cleanup", Reason: "export_cleanup", Exit: 125}
 	diagnostic.setProcessStatus(process)
 	result.ReviewDiagnostics = appendReviewDiagnostic(result.ReviewDiagnostics, diagnostic)
-	result.Result, result.ReviewCandidate, result.StrictReview = "", "", nil
+	result.Result, result.ReviewCandidate, result.StrictReview, result.PackageCommands = "", "", nil, nil
 	if result.ExitCode != nil {
 		result.ExitCode = &diagnostic.Exit
 		if result.Failure != nil && *result.Failure == "codex_protocol_error" {
@@ -351,7 +411,7 @@ func recordReviewPreparation(dir string) bool {
 func recoverReviewPreparation(dir, launch, boot string, group *controlGroup) {
 	var p executionProcess
 	var order assignment
-	if loadRecord(dir, "order.json", &order) != nil || !order.ReviewEnvironment || order.ID != filepath.Base(dir) ||
+	if loadRecord(dir, "order.json", &order) != nil || !order.privateExport() || order.ID != filepath.Base(dir) ||
 		loadRecord(dir, "review-preparation.json", &p) != nil || !p.supervisorValid(launch, p.StartedAt) || !uuidPattern.MatchString(boot) {
 		return
 	}
@@ -447,7 +507,8 @@ func (r *reviewCopy) watch() (*reviewWatch, error) {
 	if _, err := w.add(comparisonPath(r.source), "comparison.json", syscall.IN_DONT_FOLLOW|syscall.IN_MOVE_SELF|syscall.IN_DELETE_SELF|syscall.IN_ATTRIB|syscall.IN_MODIFY|syscall.IN_CLOSE_WRITE); err != nil {
 		return fail("monitor_setup", "comparison.json", err)
 	}
-	for role, root := range map[string]string{"candidate": r.source, "base": r.base} {
+	for role := range r.exportTrees() {
+		root := filepath.Join(exportRoot, role)
 		if err := w.addTree(root, role); err != nil {
 			return fail("monitor_setup", reviewWatchPath(exportRoot, role, err), err)
 		}
@@ -533,7 +594,7 @@ func (r *reviewCopy) verifyExportBinding(watch *reviewWatch, process *os.Process
 		return false
 	}
 	if r.unchanged(stop) {
-		return true
+		return r.verifyExportWatch(watch, process)
 	}
 	if !r.testChanged {
 		r.recordExportIntegrity(reviewDiagnostic{Kind: "integrity", Reason: "export_binding"}, process)

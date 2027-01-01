@@ -1,6 +1,6 @@
 {
   "name": "brosoft-roadmapper",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "private": true,
   "license": "MIT",
   "engines": {
@@ -13,7 +13,6 @@
     "prestage": "npm run build",
     "stage": "node scripts/stage.cjs",
     "package:install": "bash scripts/package-install.sh",
-    "package:update": "bash scripts/package-install.sh --update",
     "migrate": "node dist/migrate.js",
     "start": "node dist/server.js"
   },

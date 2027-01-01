@@ -1,3 +1,7 @@
+import type { Client } from 'pg';
+import { readValidationReport } from './milestone-validation.js';
+import { requireBrowserSession } from './operator-actor.js';
+import { requireEditableMilestone } from './development-runs.js';
 import { z } from 'zod';
 import { insertConcept, itemFields, readDefinition, writeRoadmap } from './roadmap.js';
 import { requireNoRelease } from './product-releases.js';
@@ -54,8 +58,7 @@ export function backlogHistory(project: string, id: string) {
   });
 }
 
-export function saveBacklog(project: string, input: unknown, id?: string) {
-  validateId(project, 'project');
+function backlogFields(input: unknown, id?: string) {
   const allowed = ['category','title','description','origin','priority','status','milestone_id','checkpoint_id',id ? 'revision' : 'id'];
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !allowed.includes(k)))
     throw new ProjectError(400, 'Invalid backlog fields.');
@@ -79,28 +82,73 @@ export function saveBacklog(project: string, input: unknown, id?: string) {
   if (checkpoint_id != null) validateId(checkpoint_id, 'checkpoint');
   if (milestone_id && checkpoint_id) throw new ProjectError(400, 'Choose one assignment.');
   const requested = id ? itemNumber(id) : fields.id === undefined ? undefined : itemNumber(fields.id);
+  return { id, requested, revision, category, title, description, origin, priority, status, milestone_id, checkpoint_id };
+}
+
+async function appendRevision(client: Client, project: string, fields: ReturnType<typeof backlogFields>) {
+  const { id, requested, revision, category, title, description, origin, priority, status, milestone_id, checkpoint_id } = fields;
+  const number = requested ?? (await client.query<{ next: number }>(
+    'SELECT COALESCE(max(number),0)+1 AS next FROM public.backlog_revisions WHERE project_id=$1', [project])).rows[0].next;
+  if (number > 999999999) throw new ProjectError(409, 'Choose an unused backlog ID.');
+  const latest = (await client.query<{ revision: number }>(`SELECT revision FROM public.backlog_revisions
+    WHERE project_id=$1 AND number=$2 ORDER BY revision DESC LIMIT 1`, [project, number])).rows[0];
+  if (id && !latest) throw new ProjectError(404, 'Backlog entry not found.');
+  if (id && latest.revision !== revision) throw new ProjectError(409, 'Entry changed. Reload the backlog before saving.');
+  if (!id && latest) throw new ProjectError(409, 'Backlog ID already exists.');
+  let assignment = '';
+  if (milestone_id || checkpoint_id) {
+    const match = await client.query<Target>(`SELECT * FROM (${targets}) t WHERE id=$2 AND kind=$3`,
+      [project, milestone_id ?? checkpoint_id, milestone_id ? 'milestone' : 'checkpoint']);
+    if (!match.rows.length) throw new ProjectError(400, 'Assignment must belong to this project.');
+    assignment = match.rows[0].label;
+  }
+  const result = await client.query<BacklogEntry>(`INSERT INTO public.backlog_revisions
+    (project_id,number,revision,category,title,description,origin,priority,status,milestone_id,checkpoint_id,assignment)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING ${detail}`,
+    [project,number,(latest?.revision ?? 0)+1,category,title,description,origin,priority,status,milestone_id,checkpoint_id,assignment]);
+  return result.rows[0];
+}
+
+const suggestionOrigin = 'VALIDATE suggestion · project ';
+
+export function saveBacklog(project: string, input: unknown, id?: string) {
+  validateId(project, 'project');
+  const fields = backlogFields(input, id);
+  if (!id && fields.origin.startsWith(suggestionOrigin))
+    throw new ProjectError(400, 'Add a VALIDATE suggestion from its report.');
   return withLockedProject(project, async (client, state) => {
     requireWritableProject(state);
-    const number = requested ?? (await client.query<{ next: number }>(
-      'SELECT COALESCE(max(number),0)+1 AS next FROM public.backlog_revisions WHERE project_id=$1', [project])).rows[0].next;
-    if (number > 999999999) throw new ProjectError(409, 'Choose an unused backlog ID.');
-    const latest = (await client.query<{ revision: number }>(`SELECT revision FROM public.backlog_revisions
-      WHERE project_id=$1 AND number=$2 ORDER BY revision DESC LIMIT 1`, [project, number])).rows[0];
-    if (id && !latest) throw new ProjectError(404, 'Backlog entry not found.');
-    if (id && latest.revision !== revision) throw new ProjectError(409, 'Entry changed. Reload the backlog before saving.');
-    if (!id && latest) throw new ProjectError(409, 'Backlog ID already exists.');
-    let assignment = '';
-    if (milestone_id || checkpoint_id) {
-      const match = await client.query<Target>(`SELECT * FROM (${targets}) t WHERE id=$2 AND kind=$3`,
-        [project, milestone_id ?? checkpoint_id, milestone_id ? 'milestone' : 'checkpoint']);
-      if (!match.rows.length) throw new ProjectError(400, 'Assignment must belong to this project.');
-      assignment = match.rows[0].label;
-    }
-    const result = await client.query<BacklogEntry>(`INSERT INTO public.backlog_revisions
-      (project_id,number,revision,category,title,description,origin,priority,status,milestone_id,checkpoint_id,assignment)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING ${detail}`,
-      [project,number,(latest?.revision ?? 0)+1,category,title,description,origin,priority,status,milestone_id,checkpoint_id,assignment]);
-    return result.rows[0];
+    return appendRevision(client, project, fields);
+  });
+}
+
+export function addValidationSuggestion(project: string, run: string, job: string, index: string,
+  authorization: string | (() => Promise<void>)) {
+  validateId(project, 'project');
+  validateId(run, 'milestone run');
+  validateId(job, 'job');
+  if (!/^(?:0|[1-9]\d*)$/.test(index) || !Number.isSafeInteger(Number(index)))
+    throw new ProjectError(400, 'Invalid suggestion index.');
+  return withLockedProject(project, async (client, state) => {
+    requireWritableProject(state);
+    if (typeof authorization === 'string') await requireBrowserSession(client, authorization);
+    else await authorization();
+    const report = await readValidationReport(client, state.id, run.toLowerCase(), job.toLowerCase());
+    const suggestion = report?.suggestions[Number(index)];
+    if (!report || !suggestion) throw new ProjectError(404, 'Validation suggestion not found.');
+    const origin = suggestionOrigin + state.id + ' · milestone ' + report.milestone_id + ' · run ' + run.toLowerCase() +
+      ' · job ' + report.job_id + ' · candidate ' + report.candidate + ' · index ' + index;
+
+    // Revision one retains the source even if the operator edits or transfers the entry.
+    // The project lock serializes retries with all other backlog writes.
+    const { rows: [existing] } = await client.query<BacklogEntry>(`SELECT ${detail} FROM public.backlog_revisions
+      WHERE project_id=$1 AND number=(SELECT number FROM public.backlog_revisions
+        WHERE project_id=$1 AND revision=1 AND origin=$2) ORDER BY revision DESC LIMIT 1`, [state.id, origin]);
+    if (existing) return existing;
+    return appendRevision(client, state.id, backlogFields({
+      category: 'VALIDATE', title: suggestion.title, description: suggestion.description,
+      origin, priority: 'normal', status: 'open', milestone_id: report.milestone_id,
+    }));
   });
 }
 
@@ -146,6 +194,7 @@ export function transferBacklog(project: string, input: unknown) {
       throw new ProjectError(409, 'Entry changed. Reload the backlog before transferring.');
     const sources = latest.rows.map(row => row.id + ' (revision ' + row.revision + ') · ' + row.title);
     const definition = readDefinition({ goal: title, initial_situation: 'Project backlog\n' + sources.join('\n') });
+    await requireEditableMilestone(client,project,milestone_id);
     const checkpoint = await insertConcept(client, project, milestone_id, number, title, definition);
     await client.query(`INSERT INTO public.backlog_revisions
       (project_id,number,revision,category,title,description,origin,priority,status,checkpoint_id,assignment,transferred)

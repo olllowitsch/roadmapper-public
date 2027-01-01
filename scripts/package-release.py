@@ -12,8 +12,11 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "ansible/roles/roadmapper_install/files"))
 from release_version import PUBLIC_VERSION, check_migrations
+import release_binding
 
 
 def digest(path):
@@ -31,21 +34,43 @@ def pack(tree, output):
     sums.unlink(missing_ok=True)
     sums.write_text(manifest(tree).replace("  ", "  ./"))
     with output.open("xb") as stream:
-        tar = subprocess.Popen(["tar", "--sort=name", "--format=gnu", "--mtime=@0",
-                                "--owner=0", "--group=0", "--numeric-owner", "--mode=u=rwX,go=rX",
-                                "-C", tree.parent, "-cf", "-", tree.name], stdout=subprocess.PIPE,
-                               env=dict(os.environ, LC_ALL="C"))
-        subprocess.run(["gzip", "-n"], stdin=tar.stdout, stdout=stream, check=True)
-        if tar.wait():
-            raise SystemExit("tar failed")
+        with subprocess.Popen(["tar", "--sort=name", "--format=gnu", "--mtime=@0",
+                               "--owner=0", "--group=0", "--numeric-owner", "--mode=u=rwX,go=rX",
+                               "-C", tree.parent, "-cf", "-", tree.name], stdout=subprocess.PIPE,
+                              env=dict(os.environ, LC_ALL="C")) as tar:
+            with tar.stdout:
+                subprocess.run(["gzip", "-n"], stdin=tar.stdout, stdout=stream, check=True)
+            if tar.wait():
+                raise SystemExit("tar failed")
 
 
-def build(tag, wheels, output, work, binding=None):
+def check_source(binding):
+    inventory = (ROOT.parent / "SOURCE.sha256").read_bytes()
+    release_binding.verify(binding, inventory, (ROOT.parent / "source.tar.gz").read_bytes())
+    # Only dist and node_modules are build outputs. Reject additional files
+    # before recursively copying any part of the tree to an asset.
+    actual = []
+    for path in sorted(ROOT.rglob("*"), key=lambda p: p.as_posix()):
+        name = path.relative_to(ROOT)
+        if name.parts[0] in ("dist", "node_modules"):
+            continue
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise ValueError("Unexpected export entry.")
+        if path.is_file():
+            actual.append(f"{digest(path)}  {name}\n")
+    if "".join(actual).encode() != inventory:
+        raise ValueError("Build requires the unchanged public export.")
+
+
+def build(tag, wheels, output, work, binding):
     version = tag[1:]
     if tag != f"v{PUBLIC_VERSION}" or json.loads((ROOT / "package.json").read_text())["version"] != PUBLIC_VERSION:
-        raise ValueError("Explicit v3.0.0 tag must match the source version")
+        raise ValueError("Explicit v4.0.0 tag must match the source version")
+    check_source(binding)
     check_migrations(ROOT / "migrations")
-    if manifest(wheels) != (ROOT / "scripts/release-wheels.sha256").read_text():
+    if (wheels.is_symlink() or not wheels.is_dir() or
+            any(p.is_symlink() or not p.is_file() for p in wheels.iterdir()) or
+            manifest(wheels) != (ROOT / "scripts/release-wheels.sha256").read_text()):
         raise ValueError("Wheel set differs from scripts/release-wheels.sha256")
     notices = ("WHEEL-NOTICES.txt", "RUST-COPYRIGHT.html.txt", "THIRD-PARTY.md")
     if "".join(f"{digest(ROOT / n)}  {n}\n" for n in notices) != (ROOT / "scripts/release-notices.sha256").read_text():
@@ -55,11 +80,11 @@ def build(tag, wheels, output, work, binding=None):
     source.mkdir()
     for name in ("agent", "ansible", "config", "docs", "migrations", "public", "scripts", "src", "vendor"):
         shutil.copytree(ROOT / name, source / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.retry"))
-    for name in ("LICENSE", "NPM-NOTICES.txt", "THIRD-PARTY.md", "README.md", "tsconfig.json", "package.json", "package-lock.json"):
+    for name in ("LICENSE", "NPM-NOTICES.txt", "THIRD-PARTY.md", "README.md", "RELEASE-NOTES.md", "WHEEL-NOTICES.txt", "RUST-COPYRIGHT.html.txt", "tsconfig.json", "package.json", "package-lock.json"):
         shutil.copyfile(ROOT / name, source / name)
     (source / "node_modules").symlink_to(ROOT / "node_modules")
     assets = {}
-    for kind in ("install", "update", "agent", "recovery"):
+    for kind in ("install", "agent", "recovery"):
         stage = work / kind
         stage.mkdir()
         artifact = "agent-ansible" if kind == "agent" else kind
@@ -74,10 +99,7 @@ def build(tag, wheels, output, work, binding=None):
                 shutil.copyfile(source / file, tree / file)
             subprocess.run([sys.executable, "-B", "scripts/package-agent.py", version, tree], cwd=source, check=True)
         else:
-            command = ["bash", "scripts/package-recovery.sh" if kind == "recovery" else "scripts/package-install.sh"]
-            if kind == "update":
-                command.append("--update")
-            subprocess.run([*command, stage], cwd=source, check=True)
+            subprocess.run(["bash", f"scripts/package-{kind}.sh", stage], cwd=source, check=True)
             with tarfile.open(next(stage.glob("*.tar.gz"))) as archive:
                 archive.extractall(stage, filter="data")
             next(p for p in stage.iterdir() if p.is_dir()).rename(tree)
@@ -85,8 +107,7 @@ def build(tag, wheels, output, work, binding=None):
         for notice in notices:
             shutil.copyfile(ROOT / notice, tree / notice)
         shutil.copyfile(source / "ansible/requirements.txt", tree / "ansible/requirements.txt")
-        if binding is not None:
-            (tree / "SOURCE-BINDING.json").write_bytes(binding)
+        (tree / "SOURCE-BINDING.json").write_bytes(binding)
         asset = output / (name + ".tar.gz")
         pack(tree, asset)
         assets[kind] = [asset.name, digest(asset)]

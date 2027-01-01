@@ -29,7 +29,7 @@ import (
 //go:embed NOTICES.txt
 var licenseNotices string
 
-var version = "3.0.0"
+var version = "4.0.0"
 
 const pullPath = "/api/agent/v1/pull"
 const heartbeatInterval = 10 * time.Second
@@ -54,10 +54,11 @@ type config struct {
 }
 
 type heartbeat struct {
+	AcceptMilestoneRun        bool                 `json:"accept_milestone_run,omitempty"`
+	AcceptMilestonePlan       bool                 `json:"accept_milestone_plan,omitempty"`
+	AcceptTestProbe           bool                 `json:"accept_test_probe,omitempty"`
 	Executors                 []executorCapability `json:"executors,omitempty"`
 	AcceptRoadmapPlanner      bool                 `json:"accept_roadmap_planner,omitempty"`
-	AcceptMilestoneReview     bool                 `json:"accept_milestone_review,omitempty"`
-	AcceptCodePackages        bool                 `json:"accept_code_packages,omitempty"`
 	AcceptAdministrativeTests bool                 `json:"accept_administrative_tests,omitempty"`
 	AcceptModelEscalation     bool                 `json:"accept_model_escalation,omitempty"`
 	AcceptExtendedSessions    bool                 `json:"accept_extended_sessions,omitempty"`
@@ -78,7 +79,6 @@ type heartbeat struct {
 	AcceptReviewResume        bool                 `json:"accept_review_resume,omitempty"`
 	AcceptCode                bool                 `json:"accept_code,omitempty"`
 	AcceptVerifiedMain        bool                 `json:"accept_verified_main,omitempty"`
-	AcceptPrivateBatch        bool                 `json:"accept_private_batch,omitempty"`
 	AcceptInitialGitRetry     bool                 `json:"accept_initial_git_retry,omitempty"`
 	AcceptGitRecovery         bool                 `json:"accept_git_recovery,omitempty"`
 	AcceptRelease             bool                 `json:"accept_release,omitempty"`
@@ -201,37 +201,73 @@ func pull(ctx context.Context, client *http.Client, endpoint, token string, payl
 	case resp.StatusCode == http.StatusNoContent:
 		return pullReply{}, nil
 	case resp.StatusCode == http.StatusOK:
-		return decodeReply(resp, acceptJobs)
+		reply, err := decodeReply(resp, acceptJobs)
+		if err == nil && !reply.currentDevelopment() {
+			return pullReply{}, errors.New("retired development order in agent pull")
+		}
+		return reply, err
 	case resp.StatusCode == http.StatusRequestEntityTooLarge:
 		return pullReply{}, errHeartbeatTooLarge
 	case resp.StatusCode == http.StatusBadRequest:
-		return pullReply{}, errHeartbeatInvalid
+		// Only the pre-dispatch schema rejection permits a compatibility retry.
+		var problem map[string]string
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 513))
+		if err == nil && len(body) <= 512 && json.Unmarshal(body, &problem) == nil && len(problem) == 1 && problem["error"] == "Invalid agent data." {
+			return pullReply{}, errHeartbeatInvalid
+		}
+		return pullReply{}, errors.New("heartbeat rejected (HTTP 400, unexpected response)")
 	default:
 		return pullReply{}, fmt.Errorf("heartbeat rejected (HTTP %d)", resp.StatusCode)
 	}
 }
 
+// V3 supports execution_readiness and HELPER assignments.
+// Only remove the V4 probe extension, and never mutate the next V4 sample.
+func v3Heartbeat(message heartbeat) heartbeat {
+	message.AcceptTestProbe = false
+	if message.Health != nil {
+		health := *message.Health
+		health.TestProbe, health.LastTest = nil, nil
+		message.Health = &health
+	}
+	return message
+}
+
 func pullHeartbeat(ctx context.Context, client *http.Client, endpoint, token string, message heartbeat) (pullReply, error) {
+	limit := heartbeatLimit
 	attempt := func(message heartbeat) (pullReply, error) {
-		data := encodeHeartbeat(message, heartbeatLimit)
+		data := encodeHeartbeat(message, limit)
+		if len(data) > limit {
+			return pullReply{}, errHeartbeatTooLarge
+		}
 		reply, err := pull(ctx, client, endpoint, token, data, message.AcceptJobs)
 		if errors.Is(err, errHeartbeatTooLarge) && len(data) > legacyHeartbeatLimit {
 			// An older proxy or server rejects the oversized body before processing the pull.
-			return pull(ctx, client, endpoint, token, encodeHeartbeat(message, legacyHeartbeatLimit), message.AcceptJobs)
+			limit = legacyHeartbeatLimit
+			data = encodeHeartbeat(message, limit)
+			if len(data) > limit {
+				return pullReply{}, errHeartbeatTooLarge
+			}
+			return pull(ctx, client, endpoint, token, data, message.AcceptJobs)
 		}
 		return reply, err
 	}
 	reply, err := attempt(message)
-	if errors.Is(err, errHeartbeatInvalid) && message.AcceptMilestoneReview {
-		message.AcceptMilestoneReview = false
+	if errors.Is(err, errHeartbeatInvalid) && message.AcceptMilestoneRun {
+		message.AcceptMilestoneRun = false
+		reply, err = attempt(message)
+	}
+	if errors.Is(err, errHeartbeatInvalid) && message.AcceptMilestonePlan {
+		message.AcceptMilestonePlan = false
+		reply, err = attempt(message)
+	}
+	if errors.Is(err, errHeartbeatInvalid) && (message.AcceptTestProbe ||
+		message.Health != nil && (message.Health.TestProbe != nil || message.Health.LastTest != nil)) {
+		message = v3Heartbeat(message)
 		reply, err = attempt(message)
 	}
 	if errors.Is(err, errHeartbeatInvalid) && message.AcceptRoadmapPlanner {
 		message.AcceptRoadmapPlanner = false
-		reply, err = attempt(message)
-	}
-	if errors.Is(err, errHeartbeatInvalid) && message.AcceptCodePackages {
-		message.AcceptCodePackages = false
 		reply, err = attempt(message)
 	}
 	if errors.Is(err, errHeartbeatInvalid) && message.AcceptProjectImport {
@@ -281,6 +317,7 @@ func run(ctx context.Context, path string) error {
 	}()
 	if a.spool != nil {
 		a.codex = &codexEvidence{}
+		a.lastTest = &atomic.Pointer[testEvidence]{}
 		a.ollama = &atomic.Pointer[executorCapability]{}
 		a.claudeStatus = &atomic.Pointer[string]{}
 		a.quotas = &quotaReadings{}
@@ -289,10 +326,13 @@ func run(ctx context.Context, path string) error {
 		}
 	}
 
+	var latestProbe atomic.Pointer[workspaceObservation]
+	probeSlot := make(chan struct{}, 1)
 	var legacy codexMonitor
 	var executionReadiness atomic.Pointer[[]executionProbe]
 	if a.spool != nil {
 		workers.Go(func() { a.monitorQuota(workCtx) })
+		workers.Go(func() { a.monitorReconciliation(workCtx) })
 		workers.Go(func() { monitorOllama(workCtx, a.spool.path, a.ollama) })
 		workers.Go(func() { monitorClaude(workCtx, a.spool.path, a.claudeStatus) })
 		workers.Go(func() { legacy.run(workCtx, a) })
@@ -323,13 +363,26 @@ func run(ctx context.Context, path string) error {
 				health.ExecutionReadiness = append(health.ExecutionReadiness, sample)
 			}
 		}
+		if a.spool != nil {
+			if health == nil {
+				health = &healthMeasurement{AgeMillis: -1}
+			}
+			if sample := latestProbe.Load(); sample != nil {
+				copy := *sample
+				copy.Age = time.Since(copy.checked).Milliseconds()
+				health.TestProbe = &copy
+			}
+			health.LastTest = a.lastTest.Load()
+		}
 		development := a.spool != nil && developmentAvailable()
 		administrative := a.spool != nil && administrativeHost(cfg.TestDBBroker)
 		return heartbeat{
-			Executors: a.discoverExecutors(legacy.configured.Load(), development, administrative), Health: health, ID: cfg.AgentID, Version: version, OS: runtime.GOOS + "/" + runtime.GOARCH,
+			AcceptMilestoneRun:  accept || acceptGit,
+			AcceptMilestonePlan: accept || acceptGit,
+			AcceptTestProbe:     a.spool != nil, Executors: a.discoverExecutors(legacy.configured.Load(), development, administrative), Health: health, ID: cfg.AgentID, Version: version, OS: runtime.GOOS + "/" + runtime.GOARCH,
 			AcceptAdministrativeTests: administrative, AcceptWorkspaceCheck: acceptWorkspaceCheck, AcceptDevelopment: accept && development, AcceptDevelopmentReview: accept && development,
-			AcceptMilestoneReview: accept, AcceptRoadmapPlanner: accept, AcceptCodePackages: accept, AcceptModelEscalation: accept, AcceptExtendedSessions: accept, AcceptRoleSessions: accept, AcceptCoherent: accept, AcceptLargePrompt: accept, AcceptReviewEnvironment: accept, AcceptReviewComparison: accept, AcceptCodeBase: accept, AcceptJobs: accept, AcceptCodex: accept, AcceptCode: accept, AcceptReviewResume: accept, AcceptCodexProfiles: accept, AcceptIsolatedLifecycle: accept,
-			AcceptRelease: acceptGit, AcceptVerifiedMain: acceptGit, AcceptGitRecovery: acceptGit, AcceptInitialGitRetry: acceptGit, AcceptPrivateBatch: acceptGit, ManageJobs: a.spool != nil, ManageAcceptance: a.spool != nil, AcceptGit: acceptGit, AcceptRevisionRestart: acceptGit, AcceptSetAside: acceptGit, AcceptProjectExport: acceptGit, AcceptProjectImport: acceptGit,
+			AcceptRoadmapPlanner: accept, AcceptModelEscalation: accept, AcceptExtendedSessions: accept, AcceptRoleSessions: accept, AcceptCoherent: accept, AcceptLargePrompt: accept, AcceptReviewEnvironment: accept, AcceptReviewComparison: accept, AcceptCodeBase: accept, AcceptJobs: accept, AcceptCodex: accept, AcceptCode: accept, AcceptReviewResume: accept, AcceptCodexProfiles: accept, AcceptIsolatedLifecycle: accept,
+			AcceptRelease: acceptGit, AcceptVerifiedMain: acceptGit, AcceptGitRecovery: acceptGit, AcceptInitialGitRetry: acceptGit, ManageJobs: a.spool != nil, ManageAcceptance: a.spool != nil, AcceptGit: acceptGit, AcceptRevisionRestart: acceptGit, AcceptSetAside: acceptGit, AcceptProjectExport: acceptGit, AcceptProjectImport: acceptGit,
 		}
 	}
 	gitSlot := make(chan struct{}, 1)
@@ -416,6 +469,15 @@ func run(ctx context.Context, path string) error {
 			workers.Go(func() {
 				defer func() { <-workspaceCheckSlot }()
 				a.reportWorkspacePathCheck(workCtx, check)
+			})
+		}
+		if q := reply.TestProbe; accept && q != nil && q.validFor(a.id) && len(probeSlot) == 0 {
+			probeSlot <- struct{}{}
+			workers.Go(func() {
+				defer func() { <-probeSlot }()
+				observation := a.measureWorkspace(workCtx, *q)
+				observation.log()
+				latestProbe.Store(&observation)
 			})
 		}
 		job := reply.Job

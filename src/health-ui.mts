@@ -1,3 +1,5 @@
+import { DataGrid, type DataGridColumn } from '@brosoft/ui/grid';
+import { detailView } from './feedback.mjs';
 import type { getSystemHealth, HealthStatus } from './health.js';
 import type { Project } from './projects.js';
 
@@ -60,10 +62,33 @@ const codexStatus = {
 
 export function renderExecutionReadiness(cell: HTMLElement, readiness?: Health['hosts'][number]['execution_readiness']) {
   cell.title = 'Service probe. Candidate-specific requirements are checked before model start.';
+  const bundle = readiness?.test_bundle;
+  if (bundle) {
+    const line = document.createElement('div');
+    line.dataset.testBundle = bundle.status;
+    line.textContent = [
+      `${bundle.executor} ${bundle.job_type} / ${bundle.profile} · Workspace probe · ${bundle.status}`,
+      new Date(bundle.checked_at).toLocaleString(), bundle.candidate?.slice(0, 12),
+      'Required ' + (bundle.required.join(', ') || '—'), 'Available ' + (bundle.available.join(', ') || '—'),
+      'Offline caches ' + (bundle.caches.join(', ') || '—'),
+      bundle.resource, bundle.cause, bundle.diagnostic?.code, bundle.diagnostic?.action,
+    ].filter(Boolean).join(' · ');
+    cell.append(line);
+  }
+  const last = readiness?.last_test;
+  if (last) {
+    const line = document.createElement('div');
+    line.dataset.testReceipt = last.receipt;
+    line.title = `Candidate ${last.candidate} · Evidence ${last.receipt}`;
+    line.textContent = `Last test (historical) · ${last.executor} ${last.job_type} / ${last.profile} · ${last.decision ? last.decision.verdict + " · " + last.decision.cause + " · " : ""}Exit ${last.exit} · ${last.candidate.slice(0, 12)} · ${new Date(last.finished_at).toLocaleString()}`;
+    cell.append(line);
+  }
   if (!readiness?.profiles.length) {
+    if (bundle || last) return;
     cell.textContent = 'Execution readiness unknown';
     return;
   }
+  if (!bundle) cell.append('Workspace probe unknown');
   for (const probe of readiness.profiles) {
     const line = document.createElement('div');
     line.dataset.executionProfile = `${probe.job_type}/${probe.profile}`;
@@ -72,7 +97,7 @@ export function renderExecutionReadiness(cell: HTMLElement, readiness?: Health['
     const time = document.createElement('time');
     time.dateTime = new Date(probe.checked_at).toISOString();
     time.textContent = new Date(probe.checked_at).toLocaleString();
-    line.append(`Codex ${probe.job_type} / ${probe.profile} · ${probe.status} · `, time);
+    line.append(`Service probe · Codex ${probe.job_type} / ${probe.profile} · ${probe.status} · `, time);
     if (probe.cli_version) line.append(` · CLI ${probe.cli_version}`);
     if (probe.diagnostic) line.append(` · ${probe.diagnostic.phase} · ${probe.diagnostic.code} · ${probe.diagnostic.action}`);
     cell.append(line);
@@ -89,46 +114,92 @@ export function hostMeasurements(host: Health['hosts'][number]): string[] {
   return [percent(host.cpu_percent), capacity(host.memory.total, host.memory.available), disks.join(' · ')];
 }
 
-function hostRow(host: Health['hosts'][number]): HTMLTableRowElement {
-  const row = document.createElement('tr');
-  const label = document.createElement('th');
-  label.scope = 'row';
-  label.textContent = host.name === host.hostname ? host.name : `${host.name} (${host.hostname})`;
-  row.append(label);
+type Host = Health['hosts'][number];
+export type HostRow = {
+  id: string;
+  values: Record<string, string>;
+  readiness?: Host['execution_readiness'];
+  details: string[];
+  actions?: () => HTMLElement;
+};
+
+export function hostGrid(target: HTMLElement, fields: [string, string, number][]) {
+  // Keep the detail window outside the grid so polling cannot detach an open dialog.
+  const view = detailView('Execution readiness');
+  view.button.hidden = true;
+  target.after(view.host);
+  const columns: DataGridColumn<HostRow>[] = fields.map(([key, caption, width]) => ({
+    key, caption, width, minWidth: 20, sortable: false, filterable: false,
+    render({ row }) {
+      if (key === 'actions') return row.actions!();
+      if (key === 'readiness') {
+        const button = document.createElement('button');
+        button.type = 'button';
+        const probes = row.readiness?.profiles ?? [];
+        const status = row.readiness?.test_bundle?.status ??
+          (probes.length ? [...new Set(probes.map(p => p.status))].join(' / ') : 'Unknown');
+        button.textContent = status + ' · Details…';
+        button.title = 'Execution readiness · ' + row.values.name;
+        button.onclick = () => {
+          view.button.textContent = button.title;
+          view.body.replaceChildren();
+          const readiness = document.createElement('div');
+          renderExecutionReadiness(readiness, row.readiness);
+          view.body.append(readiness);
+          for (const text of row.details) {
+            const line = document.createElement('p');
+            line.textContent = text;
+            view.body.append(line);
+          }
+          view.button.click();
+        };
+        return button;
+      }
+      const cell = document.createElement('span');
+      cell.textContent = row.values[key];
+      cell.title = key === 'name' ? row.values.name + ' · ' + row.id : row.values[key];
+      return cell;
+    },
+  }));
+  const grid = new DataGrid<HostRow>({
+    target, columns, layout: "fill", columnWidthStorageKey: 'roadmapper:' + target.id, rowKey: 'id',
+    data: [], paging: false, status: false,
+  });
+  grid.mount();
+  let previous = '';
+  return (rows: HostRow[]) => {
+    target.hidden = !rows.length;
+    const key = JSON.stringify(rows);
+    if (previous === key) return;
+    previous = key;
+    grid.applyResult({ rows, totalRows: rows.length });
+  };
+}
+
+function hostRow(host: Host): HostRow {
   const localTime = (time: Date) => new Date(time).toLocaleString();
-  const cells = [
-    host.agent_version,
-    `${host.online ? 'Online' : host.enabled ? 'Offline' : 'Disabled'} · ${host.last_seen_at ? localTime(host.last_seen_at) : 'no contact'}`,
-    host.status,
-    host.observed_at ? `${localTime(host.observed_at)}${host.current ? '' : ' · stale or inactive'}` : 'No measurement',
-    ...hostMeasurements(host),
-  ];
-  for (const value of cells) {
-    row.insertCell().textContent = value;
-  }
-  const codex = row.insertCell();
+  const [cpu, memory, storage] = hostMeasurements(host);
   const readiness = host.codex_readiness;
-  if (!readiness) {
-    codex.textContent = codexSummary(readiness);
-  } else {
+  const details = [storage, codexSummary(readiness)];
+  if (readiness) {
     const run = readiness.run;
-    const lines = [
-      codexSummary(readiness),
+    details.push(
       readiness.account ? `Service account ${readiness.account} (UID ${readiness.uid})` : `Service UID ${readiness.uid}`,
       `CODEX_HOME ${readiness.home}`,
       `Login check ${localTime(readiness.checked_at)}`,
-      run ? `${run.status === 'succeeded' ? 'Last Codex run succeeded' : 'Last Codex run failed'} · ${localTime(run.finished_at)}`
+      run ? `Last Codex run ${run.status === 'succeeded' ? 'succeeded' : 'failed'} · ${localTime(run.finished_at)}`
         : 'No recent execution evidence',
-    ];
-    if (readiness.alternate_home) lines.push(`Different login path (unchecked) ${readiness.alternate_home}`);
-    for (const text of lines) {
-      const line = document.createElement('div');
-      line.textContent = text;
-      codex.append(line);
-    }
+    );
+    if (readiness.alternate_home) details.push(`Different login path (unchecked) ${readiness.alternate_home}`);
   }
-  renderExecutionReadiness(row.insertCell(), host.execution_readiness);
-  return row;
+  return { id: host.id, details, readiness: host.execution_readiness, values: {
+    name: host.name === host.hostname ? host.name : `${host.name} (${host.hostname})`,
+    version: host.agent_version ?? '—',
+    contact: `${host.online ? 'Online' : host.enabled ? 'Offline' : 'Disabled'} · ${host.last_seen_at ? localTime(host.last_seen_at) : 'no contact'}`,
+    health: host.status,
+    measurement: host.observed_at ? `${localTime(host.observed_at)}${host.current ? '' : ' · stale or inactive'}` : 'No measurement',
+    cpu, memory, storage, login: codexSummary(readiness),
+  } };
 }
 
 export function mountHealth(openSystem: () => void): (next?: Project) => void {
@@ -139,8 +210,11 @@ export function mountHealth(openSystem: () => void): (next?: Project) => void {
   const web = document.querySelector<HTMLElement>('#health-web')!;
   const summary = document.querySelector<HTMLElement>('#health-summary')!;
   const info = document.querySelector<HTMLElement>('#health-information')!;
-  const table = document.querySelector<HTMLTableElement>('#health-table')!;
-  const body = table.tBodies[0];
+  const showHosts = hostGrid(document.getElementById('health-table')!, [
+    ['name','Host',190], ['version','Agent version',136], ['contact','Last contact',250],
+    ['health','Health',110], ['readiness','Execution readiness',210], ['measurement','Measurement',260],
+    ['cpu','CPU',85], ['memory','RAM',260], ['storage','Storage',340], ['login','Codex login',245],
+  ]);
   const storage = document.querySelector<HTMLElement>('#project-storage')!;
   const storedOutput = document.querySelector<HTMLElement>('#project-stored-output')!;
   const paths = document.querySelector<HTMLUListElement>('#project-storage-paths')!;
@@ -164,8 +238,7 @@ export function mountHealth(openSystem: () => void): (next?: Project) => void {
     else if (!hosts.length) detail = projectView ? 'No hosts assigned to this project.' : 'No registered hosts.';
     info.hidden = !detail;
     if (info.textContent !== detail) info.textContent = detail;
-    table.hidden = hosts.length === 0;
-    body.replaceChildren(...hosts.map(hostRow));
+    showHosts(hosts.map(hostRow));
     storage.hidden = !projectView;
     if (projectView) {
       const usage = health?.project_storage;

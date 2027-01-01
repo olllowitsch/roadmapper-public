@@ -118,6 +118,47 @@ async function finish(record: Ticket, targets: Target[], publicationStarted: boo
   } finally { expire(record); }
 }
 
+export const importConfirmation = z.strictObject({ confirm:z.literal(true), targets:z.array(z.strictObject({
+  key:z.string().max(80),agent_id:z.uuid(),directory:z.string().max(1024),
+})).max(128) });
+
+function importTicket(id: string, session: string) {
+  const record = ticket;
+  if (!record || record.id !== id || record.session !== session || record.expires < Date.now())
+    throw new ProjectError(404,'Import preview has expired. Select the package again.');
+  return record;
+}
+
+export function projectImportStatus(id: string, session: string) {
+  return display(importTicket(id, session));
+}
+
+export async function confirmProjectImport(id: string, session: string, input: unknown) {
+  const record = importTicket(id, session);
+  if (record.state === 'imported' || record.state === 'working') return display(record);
+  const parsed = importConfirmation.safeParse(input);
+  if (!parsed.success) throw new ProjectError(400,'Confirm the import and choose target agents and directories.');
+  const targets = checkMappings(record.pkg,parsed.data.targets);
+  record.state = 'working';
+  record.expires = Infinity;
+  try {
+    const reservation = await reserveImport(record.pkg,targets,session);
+    if (reservation.imported_at) {
+      record.state = 'imported';
+      record.detail = 'This project package has already been imported.';
+      expire(record);
+    } else {
+      record.detail = 'Verifying Git objects and preparing target workspaces.';
+      void finish(record,reservation.targets,reservation.activation_started);
+    }
+  } catch (error) {
+    record.state = 'failed';
+    expire(record);
+    throw error;
+  }
+  return display(record);
+}
+
 // Body reading is bounded before parsing. Only the authenticated operator route can stage a package.
 export async function handleNativeImport(request: IncomingMessage,response: ServerResponse,session: string): Promise<boolean> {
   const path = request.url ?? '';
@@ -148,9 +189,7 @@ export async function handleNativeImport(request: IncomingMessage,response: Serv
     } finally { uploading = false; }
     return true;
   }
-  const record = ticket;
-  if (!record || record.id !== id || record.session !== session || record.expires < Date.now())
-    throw new ProjectError(404,'Import preview has expired. Select the package again.');
+  const record = importTicket(id, session);
   if (request.method === 'GET') {
     json(response,200,display(record));
     return true;
@@ -164,29 +203,7 @@ export async function handleNativeImport(request: IncomingMessage,response: Serv
     if (!body) return true;
     if (ticket !== record) throw new ProjectError(409,'The import preview changed.');
     if (record.state !== 'preview' && record.state !== 'failed') throw new ProjectError(409,'Import is already running.');
-    const parsed = z.strictObject({ confirm:z.literal(true), targets:z.array(z.strictObject({
-      key:z.string().max(80),agent_id:z.uuid(),directory:z.string().max(1024),
-    })).max(128) }).safeParse(body.fields);
-    if (!parsed.success) throw new ProjectError(400,'Confirm the import and choose target agents and directories.');
-    const targets = checkMappings(record.pkg,parsed.data.targets);
-    record.state = 'working';
-    record.expires = Infinity;
-    try {
-      const reservation = await reserveImport(record.pkg,targets,session);
-      if (reservation.imported_at) {
-        record.state = 'imported';
-        record.detail = 'This project package has already been imported.';
-        expire(record);
-      } else {
-        record.detail = 'Verifying Git objects and preparing target workspaces.';
-        void finish(record,reservation.targets,reservation.activation_started);
-      }
-    } catch (error) {
-      record.state = 'failed';
-      expire(record);
-      throw error;
-    }
-    json(response,202,display(record));
+    json(response,202,await confirmProjectImport(id, session, body.fields));
     return true;
   }
   return false;

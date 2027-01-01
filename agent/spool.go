@@ -105,7 +105,16 @@ func saveRecord(dir, name string, value any) error {
 	if order, ok := value.(json.RawMessage); ok && name == "order.json" {
 		_, err = file.Write(order)
 	} else {
-		err = json.NewEncoder(file).Encode(value)
+		encoder := json.NewEncoder(file)
+		switch result := value.(type) {
+		case draftRequest, draftReply:
+			encoder.SetEscapeHTML(false)
+		case jobResult:
+			encoder.SetEscapeHTML(len(result.PackageCommands) == 0)
+		case *jobResult:
+			encoder.SetEscapeHTML(result == nil || len(result.PackageCommands) == 0)
+		}
+		err = encoder.Encode(value)
 	}
 	if err == nil {
 		err = file.Sync()
@@ -175,12 +184,14 @@ func (s *spool) record(reply pullReply) (string, error) {
 	if len(reply.Order) == 0 || len(reply.Order) > maxCodeOrder {
 		return "", errors.New("invalid job order size")
 	}
-	return s.publish(reply.Job.ID, "order.json", reply.Order, reply.Job.codePackage() != nil)
+	return s.publish(reply.Job.ID, "order.json", reply.Order, reply.Job.codePackage() != nil || reply.Job.hasMilestonePlan())
 }
 
 func loadRecord(dir, name string, value any) error {
 	limit := int64(1024 * 1024)
-	if name == "order.json" {
+	if name == "draft.json" || name == "draft-reply.json" {
+		limit = reviewOutputBytes + 1024
+	} else if name == "order.json" {
 		limit = maxCodeOrder
 	}
 	data, err := readFile(filepath.Join(dir, name), limit, func(mode os.FileMode) bool { return mode == 0o600 })

@@ -705,8 +705,11 @@ def main():
         with host.lock(args.check):
             payload = release_payload(args.agent_archive, args.agent_version, args.agent_sha256)
             workspaces = None
-            if present(host.unit):
-                require(present(host.config), "Externe Agent-Konfiguration fehlt. Für eine Controller-Unit local-agent-toolchain.py verwenden.")
+            if any(present(path) for path in (host.unit, host.config, host.prefix)):
+                require(present(host.config) and present(host.unit) and not present(host.pending),
+                        "Vollständig installierter externer Agent erforderlich. Für eine Controller-Unit local-agent-toolchain.py verwenden.")
+                require(host.active_release() == args.agent_version, "Wartung nur für die installierte Agent-Version möglich.")
+                host.verify_binary(args.agent_version, payload)
                 config = json.loads(read_regular(host.config, 4096, host.owner))
                 root = Path(config["workspace_root"])
                 require(root in (host.fresh_workspaces, host.legacy_workspaces), "Fremdes Workspace-Layout.")

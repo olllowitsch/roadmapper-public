@@ -183,7 +183,7 @@ func claudeArgs(j assignment, r startResolution) []string {
 	args := []string{"--print", "--verbose", "--output-format", "stream-json", "--model", r.Model.Value, "--effort", r.Reasoning.Value,
 		"--restricted", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", "", "--allowedTools", claudeTool,
 		"--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "", "--settings", claudeSettings, "--mcp-config", claudeMCP}
-	if j.Type == "REVIEW" {
+	if j.Type == "REVIEW" && !j.hasMilestonePlan() {
 		prompt += " Submit the final REVIEW report using StructuredOutput, following the assigned REVIEW format and snapshot."
 		// null is rejected locally by the pinned CLI if an older server did not
 		// supply the schema. Every Claude REVIEW requires structured output.
@@ -218,7 +218,7 @@ func (c *claudeLaunch) Command(j assignment, dir, observed string, write func([]
 		return executorCommand{}
 	}
 	r, _ := c.Resolve(j)
-	stream := &claudeStream{limitedOutput: limitedOutput{capture: write}, expected: j.ID, model: r.Model.Value, review: j.Type == "REVIEW"}
+	stream := &claudeStream{limitedOutput: limitedOutput{capture: write}, expected: j.ID, model: r.Model.Value, review: j.Type == "REVIEW" && !j.hasMilestonePlan()}
 	if stream.review && !bytes.HasPrefix(bytes.TrimSpace(j.ClaudeReviewSchema), []byte("{")) {
 		stream.diagnostic = "review_schema_missing"
 	}

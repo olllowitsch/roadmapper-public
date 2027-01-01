@@ -55,6 +55,14 @@ OUTPUT_LIMIT = 4 << 20
 EXCLUDED_TOP = (".git", "node_modules")
 
 
+class RunCancelled(SystemExit):
+    pass
+
+
+def cancel_run(*_):
+    raise RunCancelled(EXIT_INFRA)
+
+
 class Failure(Exception):
     def __init__(self, code, detail, exit_code=EXIT_INVALID):
         super().__init__(detail)
@@ -119,7 +127,7 @@ def strict_keys(obj, allowed, what):
 # verify a sealed cache generation. Symlinks are only accepted in candidate
 # trees and recorded with their target.
 
-def tree_digest(root, exclude_top=()):
+def tree_digest(root, exclude_top=(), *, git_modes=False):
     h = hashlib.sha256()
     count = [0, 0]
 
@@ -140,13 +148,20 @@ def tree_digest(root, exclude_top=()):
             elif stat.S_ISREG(info.st_mode):
                 count[0] += 1
                 count[1] += info.st_size
-                h.update(f"f {file_sha256(entry.path)} {child}\n".encode())
+                # Git records the owner execute bit. Do not change the sealed
+                # cache/fixture format shared with the Go resource verifier.
+                tag = ("100755" if info.st_mode & stat.S_IXUSR else "100644") if git_modes else "f"
+                h.update(f"{tag} {file_sha256(entry.path)} {child}\n".encode())
             elif stat.S_ISLNK(info.st_mode):
                 h.update(f"l {sha256_bytes(os.readlink(entry.path).encode())} {child}\n".encode())
             else:
                 raise Failure("invalid_export", f"special file in tree: {child}")
     walk(root, "")
     return h.hexdigest(), count[0], count[1]
+
+
+def candidate_digest(root):
+    return tree_digest(root, EXCLUDED_TOP, git_modes=True)
 
 
 def seal(root, keep_root_writable=False):
@@ -245,11 +260,13 @@ def load_policy(path, store_override=None):
 
 
 def load_profile(root):
+    if unsafe_component(root, PROFILE_PATH):
+        raise Failure("invalid_profile", "unsafe test profile directory")
     data = read_limited(os.path.join(root, PROFILE_PATH), 64 << 10, "profile")
     if data is None:
         return None, None
     profile = load_json(data, "profile")
-    strict_keys(profile, {"version", "runtimes", "npm", "fixtures", "optional", "manual_checks", "external_checks"}, "profile")
+    strict_keys(profile, {"version", "runtimes", "npm", "offline", "fixtures", "optional", "manual_checks", "external_checks"}, "profile")
     if profile.get("version") != FORMAT:
         raise Failure("invalid_profile", "unsupported profile version")
     runtimes = profile.get("runtimes", {})
@@ -279,6 +296,14 @@ def load_profile(root):
         values = profile.get(key, [])
         if not isinstance(values, list) or len(values) > 32 or not all(isinstance(v, str) and 0 < len(v) <= 200 for v in values):
             raise Failure("invalid_profile", f"{key} must be a list of short strings")
+    offline = profile.get("offline", {})
+    strict_keys(offline, {"go", "python"}, "profile")
+    for language, lockfiles in offline.items():
+        if language not in runtimes or not isinstance(lockfiles, list) or not 1 <= len(lockfiles) <= 16 or not all(
+                isinstance(path, str) and SAFE_REL.fullmatch(path) and
+                (os.path.basename(path) == "go.sum" if language == "go" else path.endswith((".txt", ".lock")))
+                for path in lockfiles):
+            raise Failure("invalid_profile", f"invalid {language} offline lockfiles")
     profile["_sha256"] = sha256_bytes(data)
     return profile, data
 
@@ -299,8 +324,24 @@ def sri_sha512(integrity):
 
 
 def within(root, rel):
-    target = os.path.normpath(os.path.join(root, rel))
-    return target == root or target.startswith(root.rstrip("/") + "/")
+    # Keep the root descriptor intact (including /proc/self/fd/N). Walk
+    # lexical components so neither symlinks nor a temporary escape via ..
+    # can select an external source, even with a relative candidate root.
+    if os.path.isabs(rel) or "\x00" in rel:
+        return False
+    parts = []
+    for part in rel.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return False
+            parts.pop()
+        else:
+            parts.append(part)
+            if os.path.islink(os.path.join(root, *parts)):
+                return False
+    return True
 
 
 def analyze_lockfile(root, rel, policy, meta=None):
@@ -611,19 +652,20 @@ def load_generations(store):
 
 def select_generation(store, packages, verify=True):
     wanted = {(p["url"], p["integrity"]) for p in packages}
-    best = None
+    candidates = []
     for m in load_generations(store):
         have = {(p["url"], p["integrity"]) for p in m.get("packages", [])}
-        if wanted <= have and (best is None or len(have) < len(best[1])):
-            best = (m, have)
-    if best is None:
-        return None, sorted(wanted)
-    m = best[0]
-    if verify:
-        digest, _, _ = tree_digest(os.path.join(m["_path"], "_cacache"))
-        if digest != m.get("cacache_digest"):
-            return None, sorted(wanted)
-    return m, []
+        if wanted <= have:
+            candidates.append((len(have), m["generation"], m))
+    for _, _, m in sorted(candidates):
+        if not verify:
+            return m, []
+        try:
+            if tree_digest(os.path.join(m["_path"], "_cacache"))[0] == m.get("cacache_digest"):
+                return m, []
+        except (OSError, Failure):
+            continue  # A damaged generation must not hide a verified superset.
+    return None, sorted(wanted)
 
 
 def missing_against(gen, packages):
@@ -820,6 +862,84 @@ def fixture_authorized(f, project):
     return bool(f.get("shared")) or (project is not None and project in f.get("projects", []))
 
 
+# Use the existing authorized, sealed fixture store and its single writer.
+# The operator supplies a preverified module cache or a wheel-only directory.
+# A generation covers the exact union of the selected trees' lockfile bytes.
+def offline_generations(profile, trees, requires=None):
+    for language, paths in sorted(profile.get("offline", {}).items()):
+        if requires is not None and language not in requires:
+            continue
+        hashes = set()
+        locks = []
+        for role, root in trees:
+            for path in paths:
+                if unsafe_component(root, path):
+                    raise Failure("invalid_lockfile", f"{language} unsafe lockfile path")
+                data = read_limited(os.path.join(root, path), 8 << 20, "lockfile")
+                if data is None and role == "base":
+                    continue
+                if not data:
+                    raise Failure("invalid_lockfile", f"{language} lockfile missing")
+                hashes.add(sha256_bytes(data))
+                locks.append(data.decode("utf-8", errors="replace"))
+        yield language, sha256_bytes(canonical(sorted(hashes))), locks
+
+
+def offline_fixture(policy, language, generation, project):
+    approved = policy_fixture(policy, "offline-" + language, generation)
+    if not approved:
+        raise Failure("generation_not_approved", f"{language} generation {generation} needs an approved local source", EXIT_NOT_READY)
+    if not fixture_authorized(approved, project):
+        raise Failure("fixture_foreign_project", f"{language} generation is not authorized for this project")
+    return approved
+
+
+def check_offline_data(language, path, digest, locks):
+    if not os.path.isdir(path) or os.path.islink(path):
+        raise Failure("cache_missing", f"{language} generation missing", EXIT_NOT_READY)
+    if tree_digest(path)[0] != digest:
+        raise Failure("cache_digest_mismatch", f"{language} generation differs from policy")
+    if language == "python":
+        with os.scandir(path) as entries:
+            wheels = list(entries)
+        if not wheels or any(not f.is_file(follow_symlinks=False) or not f.name.endswith(".whl") for f in wheels):
+            raise Failure("invalid_wheelhouse", "only wheel files are permitted")
+        available = {file_sha256(f.path) for f in wheels}
+        for lock in locks:
+            for line in lock.replace("\\\n", " ").splitlines():
+                line = line.partition("#")[0].strip()
+                if not line:
+                    continue
+                if not re.fullmatch(r"[a-zA-Z0-9._-]+==[a-zA-Z0-9.+!_-]+(\s+--hash=sha256:[a-f0-9]{64})+", line):
+                    raise Failure("invalid_lockfile", "expected pinned wheel requirements with sha256 hashes")
+                if not available.intersection(re.findall(r"sha256:([a-f0-9]{64})", line)):
+                    raise Failure("cache_missing", "required wheel hash is unavailable", EXIT_NOT_READY)
+    else:
+        for lock in locks:
+            for line in lock.splitlines():
+                if not line.strip():
+                    continue
+                match = re.fullmatch(r"([a-zA-Z0-9._~/-]+) (v[a-zA-Z0-9.+_-]+)(/go.mod)? (h1:[a-zA-Z0-9+/]{43}=)", line)
+                if not match or any(part in ("", ".", "..") for part in match[1].split("/")):
+                    raise Failure("invalid_lockfile", "invalid go.sum entry")
+                module, version, mod, expected = match.groups()
+                def escape(value):
+                    return re.sub("[A-Z]", lambda m: "!" + m[0].lower(), value)
+                prefix = os.path.join(path, "cache", "download", escape(module), "@v", escape(version))
+                data = read_limited(prefix + (".mod" if mod else ".ziphash"), 8 << 20, "module")
+                if not data:
+                    raise Failure("cache_missing", "required Go module missing", EXIT_NOT_READY)
+                if mod:
+                    hashed = hashlib.sha256((sha256_bytes(data) + "  go.mod\n").encode()).digest()
+                    actual = "h1:" + base64.b64encode(hashed).decode()
+                else:
+                    actual = data.decode("ascii", errors="replace").strip()
+                    if not os.path.isdir(os.path.join(path, escape(module) + "@" + escape(version))):
+                        raise Failure("cache_missing", "unpacked Go module missing", EXIT_NOT_READY)
+                if expected != actual:
+                    raise Failure("cache_digest_mismatch", "module differs from go.sum")
+
+
 def prepare_fixture(store, f, report):
     target = fixture_dir(store, f)
     if os.path.isdir(target):
@@ -878,7 +998,7 @@ def copy_tree(source, target, allow_symlinks=True, exclude_top=(), budget=None):
                 fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
                 with os.fdopen(fd, "rb") as fin, open(out, "xb") as fout:
                     shutil.copyfileobj(fin, fout, 1 << 20)
-                os.chmod(out, 0o700 if info.st_mode & 0o111 else 0o600)
+                os.chmod(out, 0o700 if info.st_mode & (stat.S_IXUSR if exclude_top else 0o111) else 0o600)
             elif stat.S_ISLNK(info.st_mode) and allow_symlinks:
                 # The manager never follows links (lstat/readlink only); a
                 # relative link must stay lexically inside the copied tree.
@@ -980,6 +1100,8 @@ def isolation_probe(requested="auto"):
             pass
         if requested == "bwrap":
             return {"mode": "unavailable", "sockets": False, "reason": "namespace_unavailable"}
+    if requested == "bwrap":
+        return {"mode": "unavailable", "sockets": False, "reason": "bwrap_missing"}
     status = proc_status()
     if status.get("NoNewPrivs") != "1" or not re.fullmatch(r"0+", status.get("CapEff", "x")) or os.path.exists("/run/credentials"):
         return {"mode": "unavailable", "sockets": False, "reason": "namespace_unavailable"}
@@ -1022,12 +1144,30 @@ def npm_action(code):
     return "Candidate: correct the lockfile in a new CODE revision."
 
 
+def effective_profile(candidate, plan_runtimes):
+    profile, _ = load_profile(candidate)
+    if plan_runtimes is None:
+        return profile
+    # A released package may add mandatory tools without writing a profile to
+    # the checkout. Preserve repository versions, fixtures and cache rules.
+    names = plan_runtimes.split(",")
+    if len(set(names)) != len(names) or not set(names) <= set(CORE_RUNTIMES + ("blender", "openblas")):
+        raise Failure("invalid_requirements", "invalid or duplicate plan runtime")
+    profile = profile or {"version": FORMAT}
+    runtimes = profile.setdefault("runtimes", {})
+    for name in names:
+        runtimes.setdefault(name, "lockfile" if name == "tsc" else "any")
+    profile["optional"] = [name for name in profile.get("optional", []) if name not in names]
+    profile["_sha256"] = sha256_bytes(canonical(profile))
+    return profile
+
+
 def preflight(policy, candidate, base=None, role="CODE", executor="unknown", project=None, requires=None,
-              isolation="auto", trusted=False, target="candidate"):
+              isolation="auto", trusted=False, target="candidate", plan_runtimes=None, package=False):
     report = {"format": FORMAT, "status": "ready", "role": role, "executor": executor, "checked_at": now(),
               "policy_sha256": policy.get("_sha256"), "items": []}
     items = report["items"]
-    profile, _ = load_profile(candidate)
+    profile = effective_profile(candidate, plan_runtimes)
     if profile is None:
         report.update(status="ready", profile=None, summary="No test profile declared; no mandatory test toolchain.")
         return report, None
@@ -1035,15 +1175,22 @@ def preflight(policy, candidate, base=None, role="CODE", executor="unknown", pro
     optional = set(profile.get("optional", []))
     runtimes = dict(profile.get("runtimes", {}))
     if requires is not None:
-        unknown = [r for r in requires if r not in runtimes and r not in policy.get("runtimes", {}) and r != "tsc"]
+        # A package client may select optional tools but cannot drop mandatory
+        # repository tools or add tools outside the bound profile and plan.
+        if package or plan_runtimes:
+            requires = sorted(set(requires) | (set(runtimes) - optional))
+            unknown = [r for r in requires if r not in runtimes]
+        else:
+            unknown = [r for r in requires if r not in runtimes and r not in policy.get("runtimes", {}) and r != "tsc"]
         if unknown:
             raise Failure("invalid_requirements", f"requested runtimes are not declared: {', '.join(unknown)}")
         runtimes = {r: runtimes.get(r, "any") for r in requires}
         optional = set()
     trees = [("candidate", candidate)] + ([("base", base)] if base else [])
+    bound_trees = trees
     if requires is not None:
         trees = [(target, base if target == "base" else candidate)]
-    iso = isolation_probe(isolation)
+    iso = isolation_probe("bwrap" if trusted else isolation)
     report["isolation"] = iso
     items.append({"kind": "isolation", "name": "runner", "status": "ready" if iso["mode"] != "unavailable" else "unavailable",
                   "mode": iso["mode"], "sockets": iso["sockets"], **({"reason": iso["reason"]} if iso["mode"] == "unavailable" else {}),
@@ -1067,6 +1214,20 @@ def preflight(policy, candidate, base=None, role="CODE", executor="unknown", pro
         if item["status"] == "ready" and runtime and runtime.get("needs_sockets") and not iso["sockets"]:
             item.update(status="unavailable", reason="sockets_denied",
                         action="Run this check through the common isolated runner with private loopback; the model tool sandbox cannot host services.")
+        if item["status"] == "ready" and trusted and runtime and not runtime.get("smoke"):
+            builtins = {
+                "node": "node -e 'if (6*7 !== 42) process.exit(1)'",
+                "npm": """set -eu
+printf '%s' '{"name":"probe","version":"1.0.0"}' > package.json
+printf '%s' '{"lockfileVersion":3,"packages":{}}' > package-lock.json
+npm ci --offline --ignore-scripts --no-audit --no-fund""",
+                "python": """python3 -I -B -c 'import tempfile, pathlib; f=tempfile.TemporaryFile(); f.write(b"ok"); f.close()'""",
+            }
+            if name in builtins:
+                runtime = dict(runtime, smoke=builtins[name])
+            elif name in ("go", "chromium", "postgresql"):
+                item.update(status="unavailable", reason="smoke_missing",
+                            action=f"Operator: install the {name} functional probe in the runtime policy.")
         if item["status"] == "ready" and runtime and runtime.get("smoke"):
             # Presence and version are not readiness: the declared functional
             # probe must pass in the same isolation the runner uses.
@@ -1104,7 +1265,10 @@ def preflight(policy, candidate, base=None, role="CODE", executor="unknown", pro
                 items.append({"kind": "npm", "name": "offline-cache", "status": "ready", "mandatory": "npm" not in optional,
                               "generation": None, "packages": 0})
         elif not blocking:
-            if gen:
+            if gen and trusted and path_writable_by_caller(os.path.join(gen["_path"], "_cacache")):
+                items.append({"kind": "npm", "name": "offline-cache", "status": "invalid", "reason": "cache_writable",
+                              "mandatory": "npm" not in optional, "action": "Operator: publish a read-only npm generation."})
+            elif gen:
                 report["npm"] = {"generation": gen["generation"], "path": os.path.join(gen["_path"], "_cacache"),
                                  "cacache_digest": gen["cacache_digest"], "packages": len(packages)}
                 items.append({"kind": "npm", "name": "offline-cache", "status": "ready", "mandatory": "npm" not in optional,
@@ -1116,6 +1280,19 @@ def preflight(policy, candidate, base=None, role="CODE", executor="unknown", pro
                 items.append({"kind": "npm", "name": "offline-cache", "status": "missing", "reason": "cache_missing",
                               "mandatory": "npm" not in optional, "missing": len(diff),
                               "action": "Preparation: run 'test-environment prepare' for this candidate (controlled, allowlisted, hash-bound)."})
+    for language, generation, locks in offline_generations(profile, bound_trees, requires):
+        item = {"kind": "cache", "name": language, "generation": generation, "mandatory": language not in optional}
+        try:
+            approved = offline_fixture(policy, language, generation, project)
+            path = os.path.join(fixture_dir(policy["store"], approved), "data")
+            check_offline_data(language, path, approved["sha256"], locks)
+            if trusted and path_writable_by_caller(path):
+                raise Failure("cache_writable", "agent must have read-only access")
+            item.update(status="ready", path=path, sha256=approved["sha256"])
+        except Failure as error:
+            item.update(status="unavailable", reason=error.code,
+                        action=f"Preparation: verify project approval and prepare the local {language} generation {generation}.")
+        items.append(item)
     for f in profile.get("fixtures", []):
         key = "fixture:" + f["name"]
         item = {"kind": "fixture", "name": f["name"], "version": f["version"], "mandatory": key not in optional}
@@ -1130,6 +1307,8 @@ def preflight(policy, candidate, base=None, role="CODE", executor="unknown", pro
             path = os.path.join(fixture_dir(policy["store"], approved), "data")
             if not os.path.isdir(path):
                 item.update(status="missing", reason="fixture_missing", action="Preparation: run 'test-environment prepare' to publish the fixture.")
+            elif trusted and path_writable_by_caller(path):
+                item.update(status="invalid", reason="cache_writable", action="Operator: publish a read-only fixture.")
             elif tree_digest(path)[0] != f["sha256"]:
                 item.update(status="invalid", reason="fixture_digest_mismatch", action="Operator: republish the fixture; the store copy changed.")
             else:
@@ -1173,6 +1352,11 @@ def runner_env(policy, report, home, tmp, cache, etc):
             spec = policy["runtimes"][item["name"]]
             path += spec.get("path_dirs", [])
             env.update({k: str(v) for k, v in spec.get("env", {}).items()})
+        if item["kind"] == "cache" and item["status"] == "ready":
+            if item["name"] == "go":
+                env["GOMODCACHE"] = item["path"]
+            else:
+                env.update(PIP_NO_INDEX="1", PIP_FIND_LINKS=item["path"], PIP_ONLY_BINARY=":all:", PIP_REQUIRE_HASHES="1")
         if item["kind"] == "fixture" and item["status"] == "ready":
             env["ROADMAP_FIXTURE_" + re.sub(r"[^A-Z0-9]", "_", item["name"].upper())] = item["path"]
     env["PATH"] = ":".join(dict.fromkeys(path + ["/usr/bin", "/bin"]))
@@ -1187,7 +1371,7 @@ def bwrap_command(policy, report, work, source_dir):
             for d in [spec.get("bundle")] + spec.get("path_dirs", []):
                 if d and os.path.isdir(d) and not d.startswith("/usr/bin") and not d.startswith("/usr/lib/") and d not in binds:
                     binds.append(d)
-        if item["kind"] == "fixture" and item["status"] == "ready":
+        if item["kind"] in ("fixture", "cache") and item["status"] == "ready":
             binds.append(item["path"])
     args = ["/usr/bin/setpriv", "--no-new-privs", "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--unshare-net",
             "--unshare-pid", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
@@ -1330,19 +1514,59 @@ def smoke_runtime(policy, item, runtime, iso):
     return code, tail
 
 
+def captured_stream(stream, remaining):
+    stream.seek(0)
+    digest, size, data = hashlib.sha256(), 0, bytearray()
+    for block in iter(lambda: stream.read(65536), b""):
+        digest.update(block)
+        size += len(block)
+        data.extend(block[:remaining - len(data)])
+    return bytes(data), digest.hexdigest(), size
+
+
+def publish_receipt(args, receipt):
+    for name in ("git_candidate", "request_id"):
+        if getattr(args, name) is not None:
+            receipt[name] = getattr(args, name)
+    receipt["receipt_sha256"] = sha256_bytes(canonical(receipt))
+    if args.receipt_dir:
+        os.makedirs(args.receipt_dir, exist_ok=True)
+        with open(os.path.join(args.receipt_dir, receipt["receipt_sha256"] + ".json"), "x") as f:
+            json.dump(receipt, f, sort_keys=True, indent=1)
+    print("ROADMAP_TEST_RECEIPT " + json.dumps(receipt, sort_keys=True), flush=True)
+
+
 def run_tests(args, policy):
-    script = sys.stdin.buffer.read(256 << 10)
+    script = sys.stdin.buffer.read((256 << 10) + 1)
+    if len(script) > 256 << 10:
+        raise Failure("invalid_request", "test script exceeds 262144 bytes", EXIT_INFRA)
     if not script.strip():
         raise Failure("invalid_request", "send the test script on stdin")
-    requires = [r for r in (args.requires or "").split(",") if r] if args.requires is not None else None
+    requires = args.requires.split(",") if args.requires is not None else None
+    if requires is not None and (len(set(requires)) != len(requires) or
+                                 not set(requires) <= set(CORE_RUNTIMES + ("blender", "openblas"))):
+        raise Failure("invalid_requirements", "invalid or duplicate test runtime", EXIT_INFRA)
+    if args.git_candidate is not None and (args.role not in ("CODE", "REVIEW", "VALIDATE") or not re.fullmatch(
+            r"(?:[a-f0-9]{40}:[a-f0-9]{40}|[a-f0-9]{64}:[a-f0-9]{64})", args.git_candidate)):
+        raise Failure("invalid_export", "invalid Git binding", EXIT_INFRA)
+    if (args.git_candidate or args.request_id) and os.path.lexists(os.path.join(args.candidate, ".git")):
+        raise Failure("invalid_export", "package tests require the private Git export, not a raw working directory", EXIT_INFRA)
+    bound = {path: candidate_digest(path)[0] for path in (args.candidate, args.base) if path}
     report, profile = preflight(policy, args.candidate, args.base, args.role, args.executor, args.project, requires,
-                                args.isolation, args.trusted, args.target)
+                                args.isolation, args.trusted, args.target, args.plan_runtimes, package=args.request_id is not None)
     if profile is None:
         raise Failure("profile_missing", "the candidate declares no test profile (.roadmapper/test-profile.json)", EXIT_NOT_READY)
     diag = {"source": args.target, "status": report["status"], "summary": report["summary"]}
+    identity = {"format": FORMAT, "execution_version": 2, "role": args.role, "executor": args.executor,
+                "target": args.target, "candidate_digest": bound[args.candidate], "script_sha256": sha256_bytes(script),
+                "profile_sha256": report["profile_sha256"], "policy_sha256": report["policy_sha256"]}
     if report["status"] != "ready":
+        failed = [i for i in report["items"] if i["status"] not in ("ready", "notice", "manual", "external")]
+        reason = "runtime_missing" if any(i["kind"] == "runtime" for i in failed) else "infrastructure"
         print("ROADMAP_TEST_DIAGNOSTIC " + json.dumps(dict(diag, kind="infrastructure", exit=EXIT_INFRA,
-              items=[i for i in report["items"] if i["status"] not in ("ready", "notice", "manual", "external")])))
+              reason=reason, items=failed)))
+        publish_receipt(args, dict(identity, execution_reason=reason, exit_code=EXIT_INFRA,
+                                   integrity_failures=[], cleanup=True, runtimes={}))
         return EXIT_INFRA
     source = args.base if args.target == "base" else args.candidate
     if source is None:
@@ -1353,10 +1577,12 @@ def run_tests(args, policy):
     started = now()
     code, output, receipt, short = EXIT_INFRA, b"", None, None
     try:
-        before, files, size = tree_digest(source, EXCLUDED_TOP)
+        before, files, size = candidate_digest(source)
+        if before != bound[source]:
+            raise Failure("candidate_changed", "bound tree changed during preflight", EXIT_INFRA)
         src = os.path.join(work, "src")
         copy_tree(source, src, exclude_top=EXCLUDED_TOP)
-        copied = tree_digest(src)[0]
+        copied = candidate_digest(src)[0]
         if copied != before:
             raise Failure("invalid_export", "private copy differs from the bound source", EXIT_INFRA)
         cache = os.path.join(work, "npm-cache")
@@ -1376,46 +1602,59 @@ def run_tests(args, policy):
         command, popen_env = isolated_command(policy, report, work, src, env, mode)
         print(f"Roadmapper common test runner: role={args.role} executor={args.executor} target={args.target} "
               f"isolation={mode} sockets={str(report['isolation']['sockets']).lower()}", flush=True)
-        log_path = os.path.join(work, "output.log")
+        start_clock = time.monotonic()
         timeout = int(args.timeout or policy.get("run_timeout_seconds", 1800))
-        with open(log_path, "wb") as log:
+        # Neither file is mounted into the writable copy. Keep stderr out
+        # of the measurement even when a tool warns before writing stdout.
+        with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as errors:
             proc = subprocess.Popen(command, cwd=src, env=popen_env, stdin=subprocess.PIPE, stdout=log,
-                                    stderr=subprocess.STDOUT, start_new_session=True)
+                                    stderr=errors, start_new_session=True)
             try:
                 proc.communicate(script, timeout=timeout)
                 code = proc.returncode
+                reason = "test" if code >= 0 else "interrupted"
+                if code < 0:
+                    code = EXIT_INFRA
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
+                code, reason = EXIT_TIMEOUT, "timeout"
+            except RunCancelled:
+                code, reason = EXIT_INFRA, "cancelled"
+            finally:
+                # The REVIEW supervisor may stop a live A/B request. The
+                # script has its own session, outside the manager's group.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
                 proc.wait()
-                code = EXIT_TIMEOUT
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)  # no service outlives the invocation
-        except (ProcessLookupError, PermissionError):
-            pass
-        with open(log_path, "rb") as f:
-            output = f.read()
+            duration = int((time.monotonic() - start_clock) * 1000)
+            output, stdout_hash, stdout_bytes = captured_stream(log, OUTPUT_LIMIT)
+            diagnostics, stderr_hash, stderr_bytes = captured_stream(errors, OUTPUT_LIMIT - len(output))
         problems = []
-        if tree_digest(source, EXCLUDED_TOP)[0] != before:
+        if any(candidate_digest(path)[0] != digest for path, digest in bound.items()):
             problems.append("bound_source_modified")
         if npm.get("path") and tree_digest(npm["path"])[0] != npm["cacache_digest"]:
             problems.append("readonly_cache_modified")
         for item in report["items"]:
-            if item["kind"] == "fixture" and item["status"] == "ready" and tree_digest(item["path"])[0] != item["sha256"]:
+            if item["kind"] in ("fixture", "cache") and item["status"] == "ready" and tree_digest(item["path"])[0] != item["sha256"]:
                 problems.append("readonly_fixture_modified")
-        if problems:
-            code = EXIT_INFRA
-        receipt = {"format": FORMAT, "role": args.role, "executor": args.executor, "target": args.target,
-                   "candidate_digest": before if args.target == "candidate" else tree_digest(args.candidate, EXCLUDED_TOP)[0],
-                   "base_digest": tree_digest(args.base, EXCLUDED_TOP)[0] if args.base else None,
+        overflow = stdout_bytes + stderr_bytes > OUTPUT_LIMIT
+        if problems or overflow:
+            code, reason = EXIT_INFRA, "integrity" if problems else "output_budget"
+        receipt = {**identity, "execution_reason": reason,
+                   "base_digest": bound.get(args.base),
                    "excluded": list(EXCLUDED_TOP), "files": files, "bytes": size,
-                   "profile_sha256": report["profile_sha256"], "policy_sha256": report["policy_sha256"],
                    "npm_generation": npm.get("generation"), "npm_cacache_digest": npm.get("cacache_digest"),
                    "runtimes": {i["name"]: {"version": i.get("version"), "sha256": i.get("sha256"),
                                             **({"smoke_exit": i["smoke"]["exit"]} if "smoke" in i else {})}
                                 for i in report["items"] if i["kind"] == "runtime" and i["status"] == "ready"},
+                   "offline_generations": {i["name"]: [i["generation"], i["sha256"]] for i in report["items"]
+                                           if i["kind"] == "cache" and i["status"] == "ready"},
                    "fixtures": {i["name"]: i["sha256"] for i in report["items"] if i["kind"] == "fixture" and i["status"] == "ready"},
                    "isolation": report["isolation"]["mode"], "sockets": report["isolation"]["sockets"],
-                   "script_sha256": sha256_bytes(script), "exit_code": code, "output_sha256": sha256_bytes(output),
+                   "exit_code": code, "output_sha256": stdout_hash,
+                   "stderr_sha256": stderr_hash, "stdout_bytes": stdout_bytes, "stderr_bytes": stderr_bytes,
+                   "duration_ms": duration, "path": env["PATH"],
                    "integrity_failures": problems, "started_at": started, "finished_at": now()}
     finally:
         cleaned = unseal_remove(short) if short else True
@@ -1423,19 +1662,23 @@ def run_tests(args, policy):
     if receipt is not None:
         receipt["cleanup"] = cleaned
         if not cleaned:
+            receipt["execution_reason"] = "cleanup"
             receipt["exit_code"] = code = EXIT_INFRA
-        receipt["receipt_sha256"] = sha256_bytes(canonical(receipt))
-        sys.stdout.buffer.write(output[:OUTPUT_LIMIT])
-        if len(output) > OUTPUT_LIMIT:
-            sys.stdout.write("\n[output truncated]\n")
+        if receipt["execution_reason"] in ("timeout", "interrupted", "cancelled", "cleanup"):
+            print("ROADMAP_TEST_DIAGNOSTIC " + json.dumps({"source": args.target,
+                  "kind": receipt["execution_reason"], "exit": code}), flush=True)
+        sys.stdout.buffer.write(output)
+        if output and not output.endswith(b"\n"):
+            sys.stdout.buffer.write(b"\n")
+        if diagnostics:
+            sys.stdout.buffer.write(b"[ROADMAP stderr]\n" + diagnostics + b"\n")
+        if overflow:
+            print("ROADMAP_TEST_DIAGNOSTIC " + json.dumps({"source": args.target, "kind": "infrastructure",
+                  "reason": "output_budget", "bytes": stdout_bytes + stderr_bytes, "maximum": OUTPUT_LIMIT, "exit": EXIT_INFRA}))
         if receipt["integrity_failures"]:
             print("ROADMAP_TEST_DIAGNOSTIC " + json.dumps({"source": args.target, "kind": "integrity",
                                                            "reasons": receipt["integrity_failures"], "exit": EXIT_INFRA}))
-        print("ROADMAP_TEST_RECEIPT " + json.dumps(receipt, sort_keys=True), flush=True)
-        if args.receipt_dir:
-            os.makedirs(args.receipt_dir, exist_ok=True)
-            with open(os.path.join(args.receipt_dir, receipt["receipt_sha256"] + ".json"), "w") as f:
-                json.dump(receipt, f, sort_keys=True, indent=1)
+        publish_receipt(args, receipt)
     return code
 
 
@@ -1514,6 +1757,7 @@ def main(argv):
         p.add_argument("--store")
         if trees:
             p.add_argument("--candidate", required=True)
+            p.add_argument("--plan-runtimes")
             p.add_argument("--base")
             p.add_argument("--project")
     p = sub.add_parser("analyze"); common(p)
@@ -1521,12 +1765,12 @@ def main(argv):
     p.add_argument("--source")
     p = sub.add_parser("preflight"); common(p)
     for q in (p,):
-        q.add_argument("--role", choices=["CODE", "REVIEW", "HELPER"], default="CODE")
+        q.add_argument("--role", choices=["CODE", "REVIEW", "HELPER", "VALIDATE"], default="CODE")
         q.add_argument("--executor", default="unknown")
         q.add_argument("--isolation", choices=["auto", "bwrap", "inherited"], default="auto")
         q.add_argument("--trusted", action="store_true")
     p = sub.add_parser("run"); common(p)
-    p.add_argument("--role", choices=["CODE", "REVIEW", "HELPER"], default="CODE")
+    p.add_argument("--role", choices=["CODE", "REVIEW", "HELPER", "VALIDATE"], default="CODE")
     p.add_argument("--executor", default="unknown")
     p.add_argument("--target", choices=["candidate", "base"], default="candidate")
     p.add_argument("--requires")
@@ -1534,6 +1778,8 @@ def main(argv):
     p.add_argument("--trusted", action="store_true")
     p.add_argument("--work-root")
     p.add_argument("--receipt-dir")
+    p.add_argument("--request-id")
+    p.add_argument("--git-candidate")
     p.add_argument("--timeout", type=int)
     p = sub.add_parser("retention"); common(p, trees=False)
     p.add_argument("--keep", type=int, default=None)
@@ -1552,7 +1798,7 @@ def main(argv):
             claimed = receipt.pop("receipt_sha256", None)
             ok = claimed == sha256_bytes(canonical(receipt))
             if ok and args.candidate:
-                ok = tree_digest(args.candidate, EXCLUDED_TOP)[0] == receipt.get("candidate_digest")
+                ok = candidate_digest(args.candidate)[0] == receipt.get("candidate_digest")
             emit({"valid": ok, "receipt_sha256": claimed})
             return 0 if ok else EXIT_INVALID
         policy = load_policy(args.policy, args.store)
@@ -1567,13 +1813,27 @@ def main(argv):
             if not os.path.isdir(root):
                 raise Failure("invalid_export", f"{root} is not a directory")
         if args.command == "run":
+            # Unwind the active probe/script and its disposable directories.
+            signal.signal(signal.SIGTERM, cancel_run)
             return run_tests(args, policy)
         if args.command == "preflight":
-            report, _ = preflight(policy, args.candidate, args.base, args.role, args.executor, args.project,
-                                  isolation=args.isolation, trusted=args.trusted)
+            before = candidate_digest(args.candidate)[0] if args.trusted or args.plan_runtimes else None
+            report, profile = preflight(policy, args.candidate, args.base, args.role, args.executor, args.project,
+                                  isolation=args.isolation, trusted=args.trusted, plan_runtimes=args.plan_runtimes)
+            if before is not None:
+                if profile is None or before != candidate_digest(args.candidate)[0]:
+                    raise Failure("candidate_changed", "test profile or candidate changed during preflight", EXIT_INFRA)
+                report["candidate_digest"] = before
+                if report["status"] == "ready":
+                    with tempfile.TemporaryDirectory(prefix="rm-access-") as work:
+                        src = os.path.join(work, "candidate")
+                        copy_tree(args.candidate, src, exclude_top=EXCLUDED_TOP)
+                        if candidate_digest(src)[0] != before:
+                            raise Failure("candidate_changed", "private copy does not match candidate", EXIT_INFRA)
+            report["runtime_path"] = runner_env(policy, report, "/tmp/home", "/tmp", "/tmp/cache", "/etc")["PATH"]
             emit(report)
             return {"ready": 0, "not_ready": EXIT_NOT_READY}.get(report["status"], EXIT_INVALID)
-        profile, _ = load_profile(args.candidate)
+        profile = effective_profile(args.candidate, args.plan_runtimes)
         if profile is None:
             emit({"status": "no_profile", "summary": "No test profile declared."})
             return 0
@@ -1583,13 +1843,22 @@ def main(argv):
         blocking = [v for v in violations if v.get("severity") != "notice"]
         gen, _ = select_generation(policy["store"], packages) if not blocking and packages else (None, [])
         latest = max(load_generations(policy["store"]), key=lambda m: m.get("created_at", ""), default=None)
-        result = {"lockfiles": digests, "packages": len(packages), "violations": violations, "npm_trees": plan["trees"],
+        offline = list(offline_generations(profile, trees))
+        generations = {language: generation for language, generation, _ in offline}
+        result = {"offline_generations": generations, "lockfiles": digests, "packages": len(packages), "violations": violations, "npm_trees": plan["trees"],
                   "generation": gen["generation"] if gen else None,
                   "missing": [f"{p['name']}@{p['version']}" for p in missing_against(gen or latest, packages)]}
         if args.command == "analyze":
-            result["status"] = "invalid" if blocking else ("ready" if gen or not packages else "missing")
+            for language, generation, locks in offline:
+                try:
+                    approved = offline_fixture(policy, language, generation, args.project)
+                    check_offline_data(language, os.path.join(fixture_dir(policy["store"], approved), "data"),
+                                       approved["sha256"], locks)
+                except Failure as error:
+                    result["missing"].append(language + ":" + error.code)
+            result["status"] = "invalid" if blocking else ("ready" if not result["missing"] and (gen or not packages) else "missing")
             emit(result)
-            return EXIT_INVALID if blocking else (0 if gen or not packages else EXIT_NOT_READY)
+            return {"invalid": EXIT_INVALID, "ready": 0, "missing": EXIT_NOT_READY}[result["status"]]
         # prepare
         if blocking:
             emit(dict(result, status="refused", summary="Preparation refused: " + "; ".join(
@@ -1597,7 +1866,24 @@ def main(argv):
             return EXIT_INVALID
         source = Source(args.source, policy) if args.source else None
         prep = {"reused": 0, "fetched": 0, "created": False, "fixtures_created": [], "fixtures_reused": []}
+        approved_fixtures = []
+        for f in profile.get("fixtures", []):
+            approved = policy_fixture(policy, f["name"], f["version"])
+            if approved is None or approved["sha256"] != f["sha256"]:
+                raise Failure("fixture_not_approved", f"fixture {f['name']} {f['version']} is not approved with this digest")
+            if not fixture_authorized(approved, args.project):
+                raise Failure("fixture_foreign_project", f"fixture {f['name']} is not authorized for this project")
+            approved_fixtures.append(approved)
+        approved_caches = []
+        for language, generation, locks in offline:
+            approved = offline_fixture(policy, language, generation, args.project)
+            approved_caches.append((language, approved, locks))
         with StoreLock(policy["store"]):
+            for language, approved, locks in approved_caches:
+                target = os.path.join(fixture_dir(policy["store"], approved), "data")
+                check_offline_data(language, target if os.path.isdir(target) else approved["source"], approved["sha256"], locks)
+            for _, approved, _ in approved_caches:
+                prepare_fixture(policy["store"], approved, prep)
             if not packages:
                 generation = None  # nothing to fetch; no empty generation is published
             elif gen:
@@ -1607,16 +1893,22 @@ def main(argv):
                 generation = build_generation(policy["store"], packages, source, policy, prep)
             if generation:
                 touch_usage(policy["store"], generation)
-            for f in profile.get("fixtures", []):
-                approved = policy_fixture(policy, f["name"], f["version"])
-                if approved is None or approved["sha256"] != f["sha256"]:
-                    raise Failure("fixture_not_approved", f"fixture {f['name']} {f['version']} is not approved with this digest")
-                if not fixture_authorized(approved, args.project):
-                    raise Failure("fixture_foreign_project", f"fixture {f['name']} is not authorized for this project")
+            for approved in approved_fixtures:
                 prepare_fixture(policy["store"], approved, prep)
         emit(dict(result, status="prepared", generation=generation, missing=[], **prep))
         return 0
+    except OSError as e:
+        if args.command == "run":
+            print("ROADMAP_TEST_DIAGNOSTIC " + json.dumps({"source": args.target, "kind": "infrastructure",
+                  "reason": "filesystem_unavailable", "exit": EXIT_INFRA}))
+        else:
+            emit({"status": "error", "reason": "filesystem_unavailable", "detail": errno.errorcode.get(e.errno, "IO")})
+        return EXIT_INFRA
     except Failure as e:
+        if args.command == "run" and (args.trusted or e.exit_code == EXIT_INFRA):
+            print("ROADMAP_TEST_DIAGNOSTIC " + json.dumps({"source": args.target, "kind": "infrastructure",
+                  "reason": e.code, "exit": EXIT_INFRA}))
+            return EXIT_INFRA
         emit({"status": "error", "reason": e.code, "detail": e.detail})
         return e.exit_code
 

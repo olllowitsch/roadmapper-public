@@ -1,4 +1,5 @@
-import { executionDiagnostic, storedExecutionProblem } from './execution-readiness.js';
+import { assignmentDigest } from './assignment-delivery.js';
+import { executionDiagnostic, isExecutionProblem, storedExecutionProblem } from './execution-readiness.js';
 import type { Client } from 'pg';
 import { ollamaFailure, ollamaProvider, ollamaReading } from './ollama.js';
 import { z } from 'zod';
@@ -7,7 +8,7 @@ import { ProjectError } from './project-error.js';
 
 const identifier = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/).refine(id => !id.startsWith('sk-'));
 export const provider = identifier.nullable();
-const role = z.enum(['CODE', 'REVIEW', 'HELPER']);
+const role = z.enum(['CODE', 'REVIEW', 'HELPER', 'VALIDATE']);
 const profile = z.enum(['restricted', 'isolated-tests', 'development', 'development-db', 'development-review', 'administrative-review']);
 // Shell and sandbox profile names are reserved and cannot select an AI adapter.
 export const aiExecutor = identifier.refine(id => id !== 'shell' && !profile.safeParse(id).success);
@@ -23,7 +24,9 @@ const capability = z.strictObject({
   billing: z.union([z.strictObject({ kind: z.literal('local') }),
     z.strictObject({ kind: z.literal('api'), max_microusd: z.int().positive() })]).optional(),
   status: z.union([z.literal('ready'), claudeBlocker]).optional(),
-  version: z.literal(1), executor: aiExecutor, provider, roles: z.array(role).min(1).max(3),
+  validate_private: z.literal(true).optional(),
+  validate_version: z.int().positive().optional(),
+  version: z.literal(1), executor: aiExecutor, provider, roles: z.array(role).min(1).max(4),
   profiles: z.array(profile).max(6),
   features: z.array(z.enum(['live', 'cancel', 'fresh', 'resume', 'extended', 'review_snapshot',
     'model', 'reasoning', 'confirmation', 'planner', 'commands', 'turns', 'context', 'catalog'])).max(14),
@@ -53,12 +56,13 @@ export const capabilities = z.array(capability).max(16).refine(items =>
 export type Matrix = z.infer<typeof capabilities>;
 
 export const binding = z.strictObject({
+  validation_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   max_api_microusd: z.int().positive().optional(),
   version: z.literal(1), executor: aiExecutor, provider, agent_id: z.uuid(), job_type: role,
   model: codexModel.nullable(), reasoning_effort: codexEffort.nullable(), profile: profile.nullable(),
   resume_session_id: z.uuid().nullable(), session_key: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   candidate: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64}):(?:[a-f0-9]{40}|[a-f0-9]{64})$/).nullable(),
-});
+}).refine(b => (b.job_type === 'VALIDATE') === !!b.validation_sha256);
 export type Binding = z.infer<typeof binding>;
 type Selection = { executor?: string; provider?: string | null; model: string | null; reasoning_effort: string | null };
 export function route(values?: { executor?: string; provider?: string | null }) {
@@ -102,7 +106,7 @@ export async function matrixFor(client: Client, agent: string) {
   return capabilities.safeParse(current?.executors).data ?? [];
 }
 
-export type Needs = { job_type: string; profile?: string | null; persistent?: boolean; extended?: boolean;
+export type Needs = { privateCandidate?: boolean; job_type: string; profile?: string | null; persistent?: boolean; extended?: boolean;
   confirmation?: boolean; planner?: boolean; commands?: boolean };
 export function matchingCapability(matrix: Matrix, values: Selection, needs: Needs) {
   const { executor, provider } = route(values);
@@ -111,6 +115,8 @@ export function matchingCapability(matrix: Matrix, values: Selection, needs: Nee
       (executor === 'claude' && c.status !== 'ready') || !c.roles.some(r => r === needs.job_type) ||
       (needs.profile && !c.profiles.some(p => p === needs.profile)) ||
       !c.features.includes('live') || !c.features.includes('cancel') || !c.features.includes('fresh') ||
+      (needs.job_type === 'VALIDATE' && (c.validate_version !== 1 || needs.privateCandidate && !c.validate_private || executor !== 'codex' || provider !== null ||
+        needs.profile !== 'restricted' || needs.persistent || values.model != null || values.reasoning_effort != null)) ||
       (needs.job_type === 'REVIEW' && !c.features.includes('review_snapshot')) ||
       (needs.persistent && !c.features.includes('resume')) || (needs.extended && !c.features.includes('extended')) ||
       (needs.confirmation && !c.features.includes('confirmation')) ||
@@ -157,6 +163,12 @@ export function capabilityIssue(matrix: Matrix, values: Selection, needs: Needs)
   if (!c) return name + ' is not advertised by the assigned agent or the agent is offline';
   if (executor === 'claude' && c.status !== 'ready') return name + ' preflight is ' + (c.status ?? 'not configured');
   if (!c.roles.some(r => r === needs.job_type)) return name + ' does not offer ' + needs.job_type;
+  if (needs.job_type === 'VALIDATE' && c.validate_version !== 1)
+    return name + ' requires VALIDATE executor contract v1, advertised ' + (c.validate_version ?? 'none');
+  if (needs.privateCandidate && !c.validate_private) return name + ' lacks private VALIDATE candidate support';
+  if (needs.job_type === 'VALIDATE' && (executor !== 'codex' || provider !== null || needs.profile !== 'restricted' ||
+      needs.persistent || values.model != null || values.reasoning_effort != null))
+    return 'VALIDATE v1 requires restricted Codex with CLI defaults and a fresh session';
   if (needs.profile && !c.profiles.some(p => p === needs.profile)) return name + ' does not support the execution profile ' + needs.profile;
   const features: string[] = c.features;
   const missing = ['live', 'cancel', 'fresh', ...(needs.job_type === 'REVIEW' ? ['review_snapshot'] : []),
@@ -188,8 +200,9 @@ export async function executionBinding(client: Client, id: string, agent: string
        coalesce(to_jsonb(j)->'ai_profile'->'routing',to_jsonb(j)->'review_binding'->'routing') AS routing,
        to_jsonb(j)->'executor_contract_version' AS contract,
        definition_snapshot->'session_binding' AS session,
+       CASE WHEN job_type='VALIDATE' THEN definition_snapshot END AS validation,
        coalesce(to_jsonb(j)->'review_binding'->'assignment'->>'candidate', definition_snapshot->>'expected_candidate') AS candidate,
-       definition_snapshot ? 'package_execution' OR definition_snapshot->'milestone_repeat' ? 'authorized_checks' AS commands,
+       definition_snapshot ? 'package_execution' OR (definition_snapshot->'milestone_repeat' ? 'authorized_checks' OR definition_snapshot->'milestone_repeat' ? 'recovery') AS commands,
        definition_snapshot ? 'milestone_review_order' AS milestone, context_snapshot->0->>'roadmap_planning'='1' AS planner
      FROM public.jobs j WHERE id=$1 AND assigned_agent_id=$2`, [id, agent]);
   if (!j || j.executor === 'shell') return;
@@ -205,16 +218,19 @@ export async function executionBinding(client: Client, id: string, agent: string
     return;
   }
   const selection = binding.safeParse({ version: j.contract, ...selectionRoute, agent_id: agent,
+    ...(j.validation && { validation_sha256: assignmentDigest(JSON.stringify(j.validation)) }),
     ...(j.routing?.billing === 'api' && { max_api_microusd: j.routing.api_microusd }),
     job_type: j.job_type, profile: j.profile, model: j.model, reasoning_effort: j.reasoning_effort,
     resume_session_id: j.resume_session_id, session_key: j.session?.key ?? null, candidate: j.candidate });
   if (!selection.success || (j.resume_session_id && !j.session?.key)) throw new ProjectError(409, 'Invalid executor session binding.');
   const matrix = await matrixFor(client, agent);
   const cap = matchingCapability(matrix, selection.data, {
-    job_type: j.job_type, profile: j.profile, persistent: !!j.session?.key, extended: !!j.session?.scope && j.session.mode !== 'checkpoint',
+    job_type: j.job_type, profile: j.profile, privateCandidate: !!j.validation?.private_candidate, persistent: !!j.session?.key, extended: !!j.session?.scope && j.session.mode !== 'checkpoint',
     planner: j.planner, commands: j.commands, confirmation: !!j.ai.escalation || j.milestone,
   });
   if (!cap) {
+    if (j.job_type === 'VALIDATE') throw new ProjectError(409, 'VALIDATE unavailable · ' +
+      capabilityIssue(matrix, selection.data, { job_type: j.job_type, profile: j.profile, privateCandidate: !!j.validation?.private_candidate }));
     if (j.executor === 'ollama') {
       const local = matrix.find(c => c.executor === j.executor && c.provider === selection.data.provider);
       const status = local?.ollama?.status;
@@ -266,7 +282,9 @@ export function executorError(row: { status: string; failure: unknown; exit_code
   // M140.40: written only by the agent before a model start (any executor).
   const testEnvironment = failure.success && failure.data === 'workspace_unavailable' &&
     !!row.diagnostic?.toString('utf8').startsWith('Test environment · ') && 'test_environment_unavailable';
-  const execution = row.executor === 'codex' && row.status === 'failed' && row.exit_code === null
+  const workspace = testEnvironment && row.exit_code === null &&
+    row.diagnostic?.toString('utf8').match(/^Test environment · (?:not_ready: REVIEW )?([a-z_]+)(?: · |\n$)/)?.[1];
+  const execution = isExecutionProblem(workspace) ? workspace : row.executor === 'codex' && row.status === 'failed' && row.exit_code === null
     ? storedExecutionProblem(row.diagnostic) : undefined;
   const code = row.status === 'cancelled' ? 'cancelled' : execution || local || claude || testEnvironment || (failure.success ? reason[failure.data]
     : row.exit_code !== null && row.exit_code !== 0 ? 'exit' : 'unknown');

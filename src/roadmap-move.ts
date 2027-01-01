@@ -1,7 +1,8 @@
+import { requireEditableMilestone } from './development-runs.js';
 import { createHash } from 'node:crypto';
 import type { Client } from 'pg';
+import type { OperatorActor } from './operator-actor.js';
 import { withDatabase } from './database.js';
-import { reconcileDevelopmentRun } from './development-runs.js';
 import { ProjectError, requireWritableProject, validateId, withLockedProject, type Project } from './projects.js';
 import { requireNoRelease } from './product-releases.js';
 import { readRoadmap, type Progress } from './roadmap.js';
@@ -39,7 +40,14 @@ function moveRequest(input: unknown, checkpoint: boolean): MoveRequest {
     milestone: typeof milestone_id === 'string' ? milestone_id.toLowerCase() : null }, confirmation };
 }
 
+// Eligibility depends on immutable backlog history. An older installation
+// cannot establish it, even for an apparently empty milestone.
+async function hasMoveSchema(client: Client) {
+  return Boolean((await client.query('SELECT 1 FROM public.schema_migrations WHERE version=42')).rowCount);
+}
+
 async function readMovable(client: Client, source: Source) {
+  await requireEditableMilestone(client,source.project,source.milestone);
   const { rows: [milestone] } = await client.query<Item>(
     'SELECT id, number, title, xmin::text AS stamp FROM public.milestones WHERE project_id=$1 AND id=$2',
     [source.project, source.milestone]);
@@ -79,6 +87,7 @@ export function checkRoadmapMove(source: Source) {
   validateSource(source);
   return withLockedProject(source.project, async (client, project) => {
     requireWritableProject(project);
+    if (!await hasMoveSchema(client)) return { available: false };
     await requireNoRelease(client, project.id);
     await readMovable(client, source);
     return { available: true };
@@ -90,7 +99,7 @@ function label(milestone: Item, checkpoint?: Item) {
     : `M${milestone.number} – ${milestone.title}`;
 }
 
-export async function moveRoadmap(source: Source, input: unknown, session: string) {
+export async function moveRoadmap(source: Source, input: unknown, actor: OperatorActor) {
   validateSource(source);
   const { target, confirmation } = moveRequest(input, Boolean(source.checkpoint));
   if (target.project === source.project.toLowerCase()) throw new ProjectError(400, 'Choose a different destination project.');
@@ -106,6 +115,7 @@ export async function moveRoadmap(source: Source, input: unknown, session: strin
       if (!from || !to) throw new ProjectError(404, 'Source or destination project not found.');
       requireWritableProject(from);
       requireWritableProject(to);
+      if (!await hasMoveSchema(client)) throw new ProjectError(409, 'Apply pending migrations before moving roadmap items.');
       await requireNoRelease(client, from.id);
       await requireNoRelease(client, to.id);
       const { milestone, members } = await readMovable(client, source);
@@ -121,6 +131,7 @@ export async function moveRoadmap(source: Source, input: unknown, session: strin
           'SELECT id, number, title, xmin::text AS stamp FROM public.milestones WHERE project_id=$1 AND id=$2', [to.id, target.milestone]);
         destination = rows[0];
         if (!destination) throw new ProjectError(404, 'Destination milestone not found.');
+        await requireEditableMilestone(client,to.id,destination.id,version.id);
         const clash = await client.query('SELECT 1 FROM public.checkpoints WHERE milestone_id=$1 AND number=$2',
           [destination.id, checkpoint.number]);
         if (clash.rowCount) throw new ProjectError(409, `M${destination.number}.${checkpoint.number} already exists in the destination milestone.`);
@@ -133,7 +144,7 @@ export async function moveRoadmap(source: Source, input: unknown, session: strin
         before: label(milestone, checkpoint), after: label(destination ?? milestone, checkpoint),
         checkpoints: members.map(member => ({ number: member.number, title: member.title })) };
       const token = createHash('sha256')
-        .update(JSON.stringify([session, from, to, milestone, members, version, destination])).digest('hex');
+        .update(JSON.stringify([actor, from, to, milestone, members, version, destination])).digest('hex');
       if (!confirmation) {
         await client.query('COMMIT');
         return { ...preview, confirmation: token };
@@ -150,7 +161,6 @@ export async function moveRoadmap(source: Source, input: unknown, session: strin
         [version.id, members.map(member => member.checkpoint_version_id)]);
 
       // Reconcile both ranges under the dispatch locks before a reverse move can restore the old scope.
-      for (const project of projects) await reconcileDevelopmentRun(client, project.id);
 
       async function progress(project: string) {
         return (await readRoadmap(client, project)).reduce<Progress>((sum, branch) => ({

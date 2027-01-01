@@ -1,10 +1,12 @@
+import { documentIssue } from './prompt-limits.js';
+import { planTestSetup } from './test-requirements.js';
 import { z } from 'zod';
-import { planningItemId, planningText, type PlanningSnapshot } from './planning-snapshot.js';
+import { planningExcerpt, planningItemId, planningText, type PlanningSnapshot } from './planning-snapshot.js';
 
 export const testRecommendation = z.strictObject({
   criterion_id: z.string().regex(/^AC-[a-f0-9]{12}(?:-[0-9]+)?$/),
-  preconditions: planningText(4000), action: planningText(4000),
-  expected_result: planningText(4000), evidence: planningText(4000),
+  preconditions: planningText, action: planningText,
+  expected_result: planningText, evidence: planningText,
   kind: z.enum(['functional', 'negative']),
 });
 const proposalSchema = z.strictObject({
@@ -13,8 +15,8 @@ const proposalSchema = z.strictObject({
   category: z.enum(['dependency', 'sequence', 'scope', 'overlap', 'test_gap', 'regression_test', 'new_requirement', 'profile']),
   target: planningItemId.nullable(),
   references: z.array(z.string().max(85)).min(1).max(12),
-  observation: planningText(4000),
-  recommendation: planningText(4000),
+  observation: planningText,
+  recommendation: planningText,
   test: testRecommendation.optional(),
 });
 
@@ -147,7 +149,7 @@ export function inspectPlanning(snapshot: PlanningSnapshot) {
       add({ priority: 'medium', confidence: 'observed', category: 'test_gap',
         observation: `No structured core test is linked to ${criterion.id} in ${row.label}.`,
         recommendation: test ? 'Exercise the stated action and record the outcome against the criterion.'
-          : `Clarify the fixture, reproducible action, expected result and evidence for this criterion: ${criterion.text.slice(0, 1200)}`,
+          : `Clarify the fixture, reproducible action, expected result and evidence for this criterion: ${planningExcerpt(criterion.text, 1200)}`,
         ...(test && { test }) });
     }
     if (plan && (!plan.core_tests.some(test => test.kind === 'negative') ||
@@ -181,7 +183,7 @@ export function inspectPlanning(snapshot: PlanningSnapshot) {
       add({ priority: replay.critical ? 'high' : 'medium', confidence: 'observed',
         category: 'regression_test', references: [...new Set([replay.review_job_id, source.id, replay.finding_id]
           .filter((id): id is string => !!id && id !== row.id))],
-        observation: `REVIEW in ${source.label} recorded this case for ${criterion.id}: ${replay.observation.slice(0, 1200)}`,
+        observation: `REVIEW in ${source.label} recorded this case for ${criterion.id}: ${planningExcerpt(replay.observation, 1200)}`,
         recommendation: 'Run the documented case on the open target to exercise the existing criterion.',
         test: test.data });
     }
@@ -206,13 +208,15 @@ new_requirement/profile), target (checkpoint UUID or null for project/milestone-
 supplied checkpoint, milestone, context, review job or finding IDs), observation, recommendation.
 For a missing or regression case on an existing criterion, include test with criterion_id, preconditions, action,
 expected_result, evidence and kind (functional/negative). Cite the source review job or finding for regression_test.
+${planTestSetup}
 Recommend concrete fixtures, expected outputs or state transitions, and evidence. Put changed product behavior in new_requirement
 without a test payload. A prerequisite outside this snapshot is uncertain. Include protected checkpoints in the assessment where
 relevant and leave their approved definitions and plans intact. No proposal authorizes development, release or acceptance.`;
 
 export function modelProposals(raw: string, snapshot: PlanningSnapshot): { proposals: PlanningProposal[]; error?: string } {
   const invalid = { error: 'The model result did not match the planning proposal format.', proposals: [] as PlanningProposal[] };
-  if (Buffer.byteLength(raw) > 160 * 1024) return invalid;
+  const size = documentIssue('planning.result', raw);
+  if (size) return { ...invalid, error: size };
   let json: unknown;
   try { json = JSON.parse(raw); } catch { return invalid; }
   const parsed = z.strictObject({ proposals: z.array(proposalSchema).max(30) }).safeParse(json);

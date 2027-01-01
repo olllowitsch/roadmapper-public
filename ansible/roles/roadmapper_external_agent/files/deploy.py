@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "roadmapper_install/files"))
-from release_version import newer, rank
+from release_version import PUBLIC_VERSION
 
 ACCOUNT = "roadmapper-agent"
 UNIT = ACCOUNT + ".service"
@@ -61,8 +61,7 @@ def read_regular(path, limit, validate=lambda info: True):
 
 
 def release_payload(path, version, expected):
-    rank(version)
-    require(VERSION.fullmatch(version) and SHA.fullmatch(expected), "Version oder SHA-256 ungültig.")
+    require(version == PUBLIC_VERSION and SHA.fullmatch(expected), "Version oder SHA-256 ungültig.")
     archive = read_regular(path, MAX_ARCHIVE)
     require(hashlib.sha256(archive).hexdigest() == expected, "Archiv-SHA-256 stimmt nicht überein.")
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r|gz") as tar:
@@ -338,15 +337,9 @@ class Host:
                 and config["ca_file"] in ("", str(self.ca)) and config["spool_directory"] == str(self.spool)
                 and config["workspace_root"] in (str(self.legacy_workspaces), str(self.fresh_workspaces)),
                 "Agent-UUID oder Bestandslayout stimmt nicht überein.")
-        if args.credentials or args.workspace or args.ca:
-            require(args.action == "install", "Bestehende Registrierung, TLS und Workspaces werden aus agent.json gelesen.")
-            expected, token, ca = self.read_install_input(args)
-            require(config == expected and read_regular(self.token, 65, self.private).decode("ascii").removesuffix("\n") == token
-                    and (not config["ca_file"] or read_regular(self.ca, 65536, self.owner) == ca),
-                    "Installationseingabe weicht vom bestehenden Agenten ab.")
+        require(not (args.credentials or args.workspace or args.ca),
+                "Bestehende Registrierung, TLS und Workspaces werden aus agent.json gelesen.")
         workspaces = self.workspace_grants(Path(config["workspace_root"]))
-        if args.workspace:
-            require(set(args.workspace) == {path.name for path in workspaces}, "Workspace-Auswahl weicht vom bestehenden Agenten ab.")
         token = read_regular(self.token, 65, self.private).decode("ascii").removesuffix("\n")
         require(SHA.fullmatch(token), "Bestandstoken hat ein ungültiges Format.")
         ca = read_regular(self.ca, 65536, self.owner) if config["ca_file"] else None
@@ -427,10 +420,10 @@ class Host:
             self.directory(path, self.root_uid, 0o755)
         return directory / "roadmapper-agent"
 
-    def verify_binary(self, version, payload=None):
+    def verify_binary(self, version, payload):
         binary = self.binary(version)
         data = read_regular(binary, MAX_ARCHIVE, self.owner)
-        require(payload is None or data == payload, f"Release {version} ist bereits mit anderen Bytes belegt.")
+        require(data == payload, f"Release {version} ist bereits mit anderen Bytes belegt.")
         require(self.as_agent(binary, "-version") == version, f"Binary meldet eine abweichende Version: {version}.")
         return binary
 
@@ -449,11 +442,8 @@ class Host:
                 sync_directory(self.releases)
         return self.verify_binary(version, payload)
 
-    def switch(self, version):
-        with tempfile.TemporaryDirectory(prefix=".switch-", dir=self.prefix) as directory:
-            link = Path(directory) / "current"
-            link.symlink_to(Path("releases") / version)
-            os.replace(link, self.current)
+    def publish(self, version):
+        self.current.symlink_to(Path("releases") / version)
         sync_directory(self.prefix)
 
     def configure(self, config, token, ca, names):
@@ -628,20 +618,19 @@ class Host:
         return changed or stopped
 
     def execute(self, args, payload):
+        require(args.version == PUBLIC_VERSION and args.action in ("install", "resume", "toolchain"),
+                "Unzulässige Agent-Version oder Aktion.")
         existing = present(self.config)
+        require(not existing or args.action != "install", "Agent bereits installiert. Nur Neuinstallation auf freiem Ziel.")
         require(existing or args.action == "install", "Kein unterstützter externer Agent installiert.")
+        require(args.action != "toolchain" or args.toolchain_lock, "Für die Toolchain-Wartung ist ein Lock erforderlich.")
         user = self.guarded_layout(existing)
-        marker = {"agent_id": args.agent_id, "version": args.version, "archive_sha256": args.sha256}
-        pending = None
+        marker = {"agent_id": args.agent_id, "version": args.version, "archive_sha256": args.sha256, "source": ""}
         if present(self.pending):
-            pending = json.loads(read_regular(self.pending, 4096, self.private))
-            require(args.action == "resume" and isinstance(pending, dict)
-                    and all(pending.get(key) == value for key, value in marker.items())
-                    and isinstance(pending.get("source"), str)
-                    and (not pending["source"] or VERSION.fullmatch(pending["source"])),
-                    "Unterbrochener Wechsel: resume mit derselben UUID, Version und Archivprüfsumme verwenden.")
+            require(args.action == "resume" and json.loads(read_regular(self.pending, 4096, self.private)) == marker,
+                    "Nur die unterbrochene Neuinstallation mit derselben UUID, Version und Archivprüfsumme fortsetzen.")
         else:
-            require(args.action != "resume", "Kein unterbrochener Wechsel vorhanden.")
+            require(args.action != "resume", "Keine unterbrochene Neuinstallation vorhanden.")
 
         if not existing:
             require(args.maintenance_confirmed,
@@ -655,66 +644,43 @@ class Host:
             print("Installation: reservierte Pfade und Konto anlegen", flush=True)
             user = self.configure(config, token, ca, args.workspace)
             self.stage(args.version, payload)
-            write_new(self.pending, raw_json(dict(marker, source="")), 0o600)
-            self.switch(args.version)
+            write_new(self.pending, raw_json(marker), 0o600)
+            self.publish(args.version)
             self.command("systemd-analyze", "--man=no", "verify", self.unit)
             self.ctl("daemon-reload")
             self.verify_unit(user)
             prepare_toolchain(args, payload, installed_workspaces=[self.fresh_workspaces / name for name in args.workspace])
         else:
-            config, token, ca, workspaces = self.read_existing(args)
-            self.verify_permissions(user, config, workspaces)
             # A fresh installation can be interrupted before daemon-reload or
             # before publishing current. Allow only the recorded fresh target.
-            fresh_resume = pending is not None and not pending["source"]
-            if fresh_resume:
+            if args.action == "resume":
                 require(not present(self.current) or self.active_release() == args.version,
                         "current wurde seit der Installation geändert.")
                 require(read_regular(self.unit, 8192, self.owner) == BASE_UNIT.read_bytes(),
                         f"Fremde oder angepasste Unit: {self.unit}")
-                current = args.version
             else:
                 self.verify_unit(user)
-                current = self.active_release()
-            old_binary = self.verify_binary(current, payload if current == args.version else None)
-            require(pending is None or current in (args.version, pending["source"]), "current passt nicht zum unterbrochenen Wechsel.")
-            require(args.action != "install" or current == args.version, "Bestehenden Agenten ausdrücklich mit update aktualisieren.")
-            if current != args.version:
-                require(self.property("UnitFileState") == "enabled", "Quelldienst ist nicht regulär aktiviert.")
-                require(newer(current, args.version),
-                        "Zielversion muss neuer sein. Downgrade oder gleichwertige Versionsnummer abgelehnt.")
-            if not fresh_resume or present(self.spool / "identity.json"):
+                require(self.active_release() == args.version, "Wartung nur für die installierte Agent-Version möglich.")
+            binary = self.verify_binary(args.version, payload)
+            config, token, ca, workspaces = self.read_existing(args)
+            self.verify_permissions(user, config, workspaces)
+            if args.action == "toolchain" or present(self.spool / "identity.json"):
                 self.spool_identity(config, user.pw_uid)
             print("Preflight: TLS und vorhandene Registrierung prüfen", flush=True)
             authorized(config, token, ca)
-            if current == args.version and pending is None:
-                return self.apply_existing_release(args, payload, user, old_binary, workspaces)
+            if args.action == "toolchain":
+                return self.apply_existing_release(args, payload, user, binary, workspaces)
             require(args.maintenance_confirmed, "Exklusives Wartungsfenster für den Agenten bestätigen.")
-            if current != args.version:
-                self.idle(user, old_binary)
-                if present(self.releases / args.version):
-                    self.verify_binary(args.version, payload)
-            if not fresh_resume or args.check:
-                prepare_toolchain(args, payload, installed_workspaces=None if fresh_resume else workspaces)
             if args.check:
+                prepare_toolchain(args, payload)
                 return False
-            if fresh_resume:
-                if not present(self.current):
-                    self.switch(args.version)
-                if self.property("LoadState") != "loaded" or self.property("NeedDaemonReload") == "yes":
-                    self.command("systemd-analyze", "--man=no", "verify", self.unit)
-                    self.ctl("daemon-reload")
-                self.verify_unit(user)
-                prepare_toolchain(args, payload, installed_workspaces=workspaces)
-            if current != args.version:
-                self.stage(args.version, payload)
-                if pending is None:
-                    write_new(self.pending, raw_json(dict(marker, source=current)), 0o600)
-                print("Wechsel: Dienst und Spool vor und nach dem Stop prüfen", flush=True)
-                self.idle(user, old_binary)
-                self.ctl("stop", UNIT)
-                require(self.idle(user, old_binary) != "active", "Quelldienst ist nach dem Stop weiterhin aktiv.")
-                self.switch(args.version)
+            if not present(self.current):
+                self.publish(args.version)
+            if self.property("LoadState") != "loaded" or self.property("NeedDaemonReload") == "yes":
+                self.command("systemd-analyze", "--man=no", "verify", self.unit)
+                self.ctl("daemon-reload")
+            self.verify_unit(user)
+            prepare_toolchain(args, payload, installed_workspaces=workspaces)
 
         print("Aktivierung: Heartbeat der unveränderten UUID abwarten", flush=True)
         binary = self.verify_binary(args.version, payload)
@@ -736,7 +702,7 @@ class Host:
 
 def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("install", "update", "resume"))
+    parser.add_argument("action", choices=("install", "resume", "toolchain"))
     parser.add_argument("archive", type=Path)
     parser.add_argument("sha256")
     parser.add_argument("version")

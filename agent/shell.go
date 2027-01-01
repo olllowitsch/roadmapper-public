@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -12,12 +13,15 @@ import (
 const outputLimit = 256 * 1024
 
 type limitedOutput struct {
+	mu        sync.Mutex
 	size      int
 	truncated bool
 	capture   func([]byte)
 }
 
 func (out *limitedOutput) Write(p []byte) (int, error) {
+	out.mu.Lock()
+	defer out.mu.Unlock()
 	length := min(len(p), outputLimit-out.size)
 	if length > 0 && out.capture != nil {
 		out.capture(p[:length])

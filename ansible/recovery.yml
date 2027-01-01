@@ -11,7 +11,7 @@
           - roadmapper_recovery_argv is sequence
           - roadmapper_recovery_argv is not string
           - roadmapper_recovery_argv | length > 0
-          - roadmapper_recovery_argv[0] in ['backup', 'restore', 'activate', 'rollback', 'retention']
+          - roadmapper_recovery_argv[0] in ['backup', 'restore', 'activate', 'retention']
           - roadmapper_recovery_argv | select('string') | list | length == roadmapper_recovery_argv | length
 
     - name: Parse check-mode arguments without host checks
@@ -35,7 +35,7 @@
       when: not ansible_check_mode
       register: roadmapper_recovery
       changed_when: >-
-        roadmapper_recovery.stdout_lines | select('match', '^(Verified backup|Restore verified offline|Restored release verified|Rollback verified|Removed )')
+        roadmapper_recovery.stdout_lines | select('match', '^(Verified backup|Restore verified offline|Restored release verified|Removed )')
         | list | length > 0
 
     - name: Report the recovery result

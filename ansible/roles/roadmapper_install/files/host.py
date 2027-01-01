@@ -222,61 +222,39 @@ def nginx_preflight(settings, configuration, target):
         ensure_free_port(settings["listen"], settings["https_port"])
 
 
+def require_fresh_paths(settings):
+    for path in (CONFIG, STATE, agent_state(settings), PREFIX):
+        require(not exists(path), f"Existing installation path: {path}. V4 requires a fresh installation.")
+
+
 def claim(settings):
-    marker = CONFIG / "install.json"
-    reserved = exists(marker)
-    if reserved:
-        require(not CONFIG.is_symlink() and CONFIG.stat().st_uid == ROOT_UID
-                and CONFIG.stat().st_mode & 0o022 == 0 and not marker.is_symlink()
-                and marker.is_file() and marker.stat().st_uid == ROOT_UID and marker.stat().st_mode & 0o077 == 0
-                and marker.read_bytes() == identity(settings),
-                f"{marker} differs from this release or operator configuration. Use the existing inputs or the update procedure.")
-    else:
-        for path in (STATE, agent_state(settings), PREFIX):
-            require(not exists(path), f"Existing installation path: {path}")
-        if exists(CONFIG):
-            require(not CONFIG.is_symlink() and CONFIG.is_dir() and CONFIG.stat().st_uid == ROOT_UID
-                    and CONFIG.stat().st_mode & 0o022 == 0 and not any(CONFIG.iterdir()),
-                    f"Existing installation path: {CONFIG}")
-        for account in ("roadmapper-web", agent_account(settings)):
-            for database in ("passwd", "group"):
-                process = subprocess.run(["getent", database, account], capture_output=True, check=False)
-                require(process.returncode == 2, f"Existing OS {database} entry: {account}")
+    # Recheck at the write boundary, even when called outside the playbook.
+    require_fresh_paths(settings)
+    for account in ("roadmapper-web", agent_account(settings)):
+        for database in ("passwd", "group"):
+            process = subprocess.run(["getent", database, account], capture_output=True, check=False)
+            require(process.returncode == 2, f"Existing OS {database} entry: {account}")
     services = ["roadmapper.service", f"{agent_account(settings)}.service"]
     if settings["host_mode"] == "dedicated":
         services.append("roadmapper-proxy.service")
     for unit in services:
-        absent = sysprop(unit, "LoadState") == "not-found"
-        path = UNITS / unit
-        owned = (reserved and not path.is_symlink() and path.is_file()
-                 and path.stat().st_uid == ROOT_UID and path.stat().st_mode & 0o022 == 0
-                 and (absent or sysprop(unit, "FragmentPath") == str(path)))
-        require(((absent and not exists(path)) or owned) and not sysprop(unit, "DropInPaths"),
+        require(sysprop(unit, "LoadState") == "not-found" and not sysprop(unit, "DropInPaths")
+                and not exists(UNITS / unit) and not exists(UNITS / (unit + ".d")),
                 f"Existing systemd unit or override: {unit}")
-    if not reserved or sysprop("roadmapper.service", "ActiveState") != "active":
-        ensure_free_port("127.0.0.1", settings["web_port"])
-    if settings["proxy"] == "nginx_private" and (
-            not reserved or sysprop("roadmapper-proxy.service", "ActiveState") != "active"):
+    ensure_free_port("127.0.0.1", settings["web_port"])
+    if settings["proxy"] == "nginx_private":
         ensure_free_port(settings["listen"], settings["https_port"])
     if settings["proxy"] == "nginx_existing":
         nginx = nginx_command()
         parent = NGINX_SITE.parent
         require(parent.is_dir() and parent.resolve() == parent and parent.stat().st_uid == ROOT_UID
                 and parent.stat().st_mode & 0o022 == 0, f"Expected a root-controlled Nginx sites directory: {parent}")
-        if exists(NGINX_SITE):
-            source = CONFIG / "site.conf"
-            require(reserved and not NGINX_SITE.is_symlink() and NGINX_SITE.is_file()
-                    and source.is_file() and NGINX_SITE.read_bytes() == source.read_bytes(),
-                    f"Existing Nginx site: {NGINX_SITE}")
-        else:
-            nginx_preflight(settings, call(*nginx, "-T"), NGINX_SITE)
-    if reserved:
-        return False
+        require(not exists(NGINX_SITE), f"Existing Nginx site: {NGINX_SITE}")
+        nginx_preflight(settings, call(*nginx, "-T"), NGINX_SITE)
     read_password(settings)
-    # Keep a new reservation private until the installer has set the
-    # individual file permissions and created the agent group.
-    CONFIG.mkdir(mode=0o700, exist_ok=True)
-    atomic(marker, identity(settings))
+    # Reserve once. A failed partial installation requires inspection too.
+    CONFIG.mkdir(mode=0o700)
+    atomic(CONFIG / "install.json", identity(settings), exclusive=True)
     return True
 
 
@@ -300,7 +278,7 @@ def read_password(settings):
 
 
 def install_payload(settings, payload, tree):
-    from update import extract, migrations, release_info
+    from maintenance import extract, migrations, release_info
     from release_version import PUBLIC_VERSION
 
     with payload.open("rb") as stream:
@@ -308,62 +286,37 @@ def install_payload(settings, payload, tree):
                 "Installation payload checksum changed.")
         stream.seek(0)
         extract(stream, tree)
-    require(release_info(tree)[0] == PUBLIC_VERSION and not exists(tree / "update-release.json"),
-            "Fresh install requires the 3.0.0 installation payload.")
+    require(release_info(tree)[0] == PUBLIC_VERSION,
+            f"Fresh install requires the {PUBLIC_VERSION} installation payload.")
     migrations(tree)
 
 
 def check_install(settings, payload):
-    from update import same_tree
-
-    require(not any(exists(path) for path in (CONFIG / "update-pending.json", STATE / "restore-pending.json")),
-            "A pending update or restore requires recovery before installation.")
-    marker = CONFIG / "install.json"
-    if exists(marker):
-        require(not CONFIG.is_symlink() and not marker.is_symlink() and marker.is_file()
-                and marker.stat().st_uid == ROOT_UID and not marker.stat().st_mode & 0o077
-                and marker.read_bytes() == identity(settings),
-                "Existing installation differs from the selected payload or operator settings. Use the supported update procedure.")
-    current = PREFIX / "current"
-    selected = settings["payload_sha256"]
-    require(re.fullmatch(r"[a-f0-9]{64}", selected), "Invalid installation payload checksum.")
-    destination = PREFIX / selected
-    if exists(current):
-        require(exists(marker) and current.is_symlink() and os.readlink(current) == destination.name
-                and destination.is_dir() and not destination.is_symlink(), "Unexpected active installation release.")
+    require_fresh_paths(settings)
+    require(re.fullmatch(r"[a-f0-9]{64}", settings["payload_sha256"]), "Invalid installation payload checksum.")
     with tempfile.TemporaryDirectory(prefix="roadmapper-install-check-") as directory:
-        tree = Path(directory)
-        install_payload(settings, payload, tree)
-        if exists(destination):
-            require(not destination.is_symlink() and destination.is_dir() and same_tree(tree, destination),
-                    "Installed release differs from the selected installation payload.")
+        install_payload(settings, payload, Path(directory))
 
 
 def release(settings, payload):
-    require(not PREFIX.is_symlink() and PREFIX.stat().st_uid == os.geteuid() and PREFIX.stat().st_mode & 0o022 == 0,
-            f"Release prefix is not root controlled: {PREFIX}")
-    current = PREFIX / "current"
+    from maintenance import controlled
+    from release_version import PUBLIC_VERSION
+
+    controlled(CONFIG, stat.S_ISDIR)
+    marker = controlled(CONFIG / "install.json", stat.S_ISREG, private=True)
+    require(marker.read_bytes() == identity(settings), "Missing or mismatched installation reservation.")
+    controlled(PREFIX, stat.S_ISDIR)
+    require(not any(PREFIX.iterdir()), f"Existing installation path: {PREFIX}")
     digest = settings["payload_sha256"]
     require(re.fullmatch(r"[a-f0-9]{64}", digest), "Invalid installation payload checksum.")
-    destination = PREFIX / digest
-    if current.is_symlink():
-        require(os.readlink(current) == digest, f"Unexpected active release: {current}")
-    else:
-        require(not exists(current), f"Unexpected active release: {current}")
-    if not exists(destination):
-        with tempfile.TemporaryDirectory(dir=PREFIX) as temp:
-            tree = Path(temp)
-            install_payload(settings, payload, tree)
-            require(call(tree / "bin/node", "--version").startswith("v24."), "Bundled Node.js 24 cannot run.")
-            from release_version import PUBLIC_VERSION
-            require(call(tree / "bin/roadmapper-agent", "-version") == PUBLIC_VERSION, "Bundled agent version differs.")
-            tree.rename(destination)
-    require(destination.is_dir() and not destination.is_symlink() and destination.stat().st_uid == os.geteuid(),
-            f"Unexpected release directory: {destination}")
-    if not current.is_symlink():
-        current.symlink_to(digest)
-        return True
-    return False
+    with tempfile.TemporaryDirectory(dir=PREFIX) as temp:
+        tree = Path(temp)
+        install_payload(settings, payload, tree)
+        require(call(tree / "bin/node", "--version").startswith("v24."), "Bundled Node.js 24 cannot run.")
+        require(call(tree / "bin/roadmapper-agent", "-version") == PUBLIC_VERSION, "Bundled agent version differs.")
+        tree.rename(PREFIX / digest)
+    (PREFIX / "current").symlink_to(digest)
+    return True
 
 
 def tls_check(settings):
@@ -464,10 +417,13 @@ def local_agent_files(settings, agent_id):
 def verified_login(origin, ca, user=None):
     run_as = ["runuser", "-u", user, "--"] if user else []
     trust = ["--cacert", str(ca)] if ca else []
-    code = call(*run_as, "curl", "-q", "--noproxy", "*", "--proto", "=https", "--silent",
-                "--show-error", "--fail", "--max-time", "3", *trust, "--output", "/dev/null",
-                "--write-out", "%{http_code}", origin + "/login")
+    curl = [*run_as, "curl", "-q", "--noproxy", "*", "--proto", "=https", "--silent",
+            "--show-error", "--max-time", "3", *trust, "--output", "/dev/null", "--write-out"]
+    code = call(*curl, "%{http_code}", origin + "/login")
     require(code == "200", f"Expected HTTP 200 at {origin}/login.")
+    challenge = call(*curl, "%{http_code} %header{www-authenticate}", origin + "/mcp")
+    require(challenge == '401 Bearer realm="Roadmapper MCP"',
+            f"Expected the Roadmapper MCP bearer challenge at {origin}/mcp.")
 
 
 def main():

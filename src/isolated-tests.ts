@@ -15,8 +15,8 @@ export async function hasIsolatedLifecycle(client: Client): Promise<boolean> {
 
 export async function snapshotTestPlan(client: Client, job: string) {
   await client.query(
-    `INSERT INTO public.isolated_test_jobs (job_id, workspace_id, revision_id, plan_version, plan)
-     SELECT j.id, j.workspace_id, j.checkpoint_revision_id, p.version, p.specification
+    `INSERT INTO public.isolated_test_jobs (job_id, workspace_id, revision_id, milestone_run_id, plan_version, plan)
+     SELECT j.id, j.workspace_id, j.checkpoint_revision_id, CASE WHEN j.checkpoint_revision_id IS NULL THEN j.milestone_run_id END, p.version, p.specification
      FROM public.jobs j JOIN public.workspaces w ON w.id = j.workspace_id
      JOIN LATERAL (
        SELECT * FROM public.isolated_test_plans WHERE workspace_id = w.id ORDER BY version DESC LIMIT 1
@@ -27,9 +27,11 @@ export async function snapshotTestPlan(client: Client, job: string) {
 
 export async function testOrder(client: Client, job: string) {
   const { rows: [order] } = await client.query(
-    `SELECT workspace_id, revision_id, plan_version, plan
+    `SELECT workspace_id, revision_id, milestone_run_id, plan_version, plan
      FROM public.isolated_test_jobs WHERE job_id = $1 AND status = 'queued'`, [job]);
-  return order;
+  if (!order) return;
+  const {revision_id,milestone_run_id,...fields}=order;
+  return {...fields,...(milestone_run_id ? {milestone_run_id} : {revision_id})};
 }
 
 export async function testDetails(client: Client, job: string) {

@@ -130,16 +130,17 @@ func (r *reviewCopy) probeDevelopmentReviewTools(ctx context.Context, requiredSe
 		}
 	}
 	cmd, err := r.reviewRunnerCommand(ctx, probe, "candidate", script, nil, "", paths, true)
-	var out reviewOutput
+	var out, stderr reviewOutput
 	if err == nil {
-		cmd.Stdout, cmd.Stderr = &out, &out
+		cmd.Stdout, cmd.Stderr = &out, &stderr
 		err = cmd.Run()
 	}
 	if err != nil || !strings.HasPrefix(out.String(), "Private REVIEW namespaces verified\n") {
-		if strings.Contains(out.String(), "chromium version probe failed:") || strings.Contains(out.String(), "Chromium functional probe failed") {
+		diagnostic := out.String() + stderr.String()
+		if strings.Contains(diagnostic, "chromium version probe failed:") || strings.Contains(diagnostic, "Chromium functional probe failed") {
 			return "browser_unavailable", browserUnavailable
 		}
-		if code := sandboxProbeCode("cli_sandbox_exit", out.String(), appArmorUsernsRestricted()); code != "sandbox_probe_failed" {
+		if code := sandboxProbeCode("cli_sandbox_exit", diagnostic, appArmorUsernsRestricted()); code != "sandbox_probe_failed" {
 			return code, "Private REVIEW runner sandbox setup failed."
 		}
 		return "test_environment_unavailable", "Private namespace, tool or loopback preflight failed."
@@ -160,7 +161,8 @@ func (r *reviewCopy) developmentReviewPreflight(job assignment, cancelled func()
 	blocked := func(code, detail string) (*strictReviewReport, string, string) {
 		return &strictReviewReport{State: "blocked", Detail: detail}, "base", code
 	}
-	for _, root := range []string{r.base, r.source} {
+	for role := range r.exportTrees() {
+		root := filepath.Join(filepath.Dir(r.source), role)
 		if !missing(filepath.Join(root, ".review-tests")) {
 			return blocked("test_environment_unavailable", "The exported tree already uses the reserved .review-tests directory.")
 		}
@@ -241,6 +243,7 @@ func (r *reviewCopy) runReviewService(ctx context.Context, job assignment, pair 
 		fmt.Fprintln(out, "REVIEW service · Invalid source binding.")
 		return 125
 	}
+	defer r.limitWatch.begin()()
 	cancelled := func() bool { return ctx.Err() != nil }
 	report := r.reviewServicePreflight(job, cancelled, source)
 	preflightFailed := report != nil
@@ -263,9 +266,9 @@ func (r *reviewCopy) runReviewService(ctx context.Context, job assignment, pair 
 		Binding       strictReviewBinding
 		State, Reason string
 	}
-	if err != nil || json.Unmarshal(raw, &receipt) != nil ||
-		receipt.Binding != r.strictBinding(job, os.Getenv("ROADMAP_STRICT_REVIEW_AGENT"), source) ||
-		(preflightFailed && (receipt.State == "pass" || receipt.State == "fail")) {
+	expected := r.strictBinding(job, os.Getenv("ROADMAP_STRICT_REVIEW_AGENT"), source)
+	if err != nil || json.Unmarshal(raw, &receipt) != nil || receipt.Binding != expected ||
+		((receipt.State == "pass" || receipt.State == "fail") && (preflightFailed || !strictExecuted(report, expected))) {
 		*slot = &strictReviewReport{State: "invalid"}
 		fmt.Fprintln(out, "REVIEW service · Invalid response binding.")
 		return 125

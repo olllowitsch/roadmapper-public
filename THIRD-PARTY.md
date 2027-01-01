@@ -14,10 +14,10 @@ material retains its own terms.
   The npm CLI is a build tool and is not distributed.
 * agent/NOTICES.txt includes Go runtime and vendored Go terms. Each agent
   binary prints these and the project license with --licenses.
-* The installation and update payloads include the bundled Node.js distribution
+* The installation payload includes the bundled Node.js distribution
   terms in docs/NODE-LICENSE.txt. Supply the matching distribution's complete
   license when building.
-* The four Ansible bundles (install, update, agent and recovery) include
+* The three Ansible bundles (install, agent and recovery) include
   unchanged wheels with their own dist-info license files. Keep those files,
   WHEEL-NOTICES.txt and RUST-COPYRIGHT.html.txt with the wheels. The latter is
   the original Rust standard library copyright document saved as plain text.

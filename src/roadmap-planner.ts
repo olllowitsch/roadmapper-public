@@ -1,3 +1,4 @@
+import { contextSnapshotBytes, documentIssue } from './prompt-limits.js';
 import { aiExecutor, hasExecutorContract, jobProfile, provider, requireCapability } from './executors.js';
 import { performance } from 'node:perf_hooks';
 import type { Client } from 'pg';
@@ -5,6 +6,7 @@ import { z } from 'zod';
 import { assignedModelIssue, resolveProfile } from './ai-profiles.js';
 import { codexEffort, codexModel } from './codex-identity.js';
 import { withDatabase } from './database.js';
+import { requireOperatorActor, type OperatorActor } from './operator-actor.js';
 import { inspectPlanning, modelProposals, planningPrompt, prioritized, testRecommendation, type PlanningProposal, type PlanningTest } from './planning-proposals.js';
 import { comparePlanningSnapshots, planningSelection, planningText, readPlanningSnapshot, snapshotHash, type PlanningSelection, type PlanningSnapshot } from './planning-snapshot.js';
 import { ProjectError, requireWritableProject, validateId, type Project } from './projects.js';
@@ -21,31 +23,30 @@ type Run = {
   model_ms?: number; token_usage?: Parameters<typeof jobTokens>[0];
 };
 
-const reviewRequest = z.strictObject({
+export const reviewRequest = z.strictObject({
   selection: planningSelection,
   previous_review_id: z.uuid().optional(),
   profile: z.strictObject({ executor: aiExecutor.optional(), provider: provider.optional(), model: codexModel.optional(), reasoning_effort: codexEffort.optional() }).optional(),
 });
-const decisionRequest = z.discriminatedUnion('action', [
+export const decisionRequest = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('reject') }),
-  z.strictObject({ action: z.literal('adopt'), recommendation: planningText(4000).optional() }),
+  z.strictObject({ action: z.literal('adopt'), recommendation: planningText.optional() }),
   z.strictObject({ action: z.literal('apply'), test: testRecommendation.optional() }),
 ]);
 
-async function plannerTransaction<T>(project: string, session: string | undefined,
+async function plannerTransaction<T>(project: string, write: { actor: OperatorActor } | undefined,
   run: (client: Client, state: Project) => Promise<T>) {
   validateId(project, 'project');
   return withDatabase(3500, async client => {
-    await client.query(session ? 'BEGIN' : 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    await client.query(write ? 'BEGIN' : 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
     try {
       if (!(await client.query('SELECT 1 FROM public.schema_migrations WHERE version=56')).rowCount)
         throw new ProjectError(409, 'Roadmap planning review requires migration 056.');
       // Use the ordinary roadmap lock without the development reconciliation hook.
       const { rows: [state] } = await client.query<Project>(
-        'SELECT id,readonly,archived FROM public.projects WHERE id=$1' + (session ? ' FOR UPDATE' : ''), [project]);
+        'SELECT id,readonly,archived FROM public.projects WHERE id=$1' + (write ? ' FOR UPDATE' : ''), [project]);
       if (!state) throw new ProjectError(404, 'Project not found.');
-      if (session && !(await client.query('SELECT 1 FROM public.operator_sessions WHERE id=$1 FOR SHARE', [session])).rowCount)
-        throw new ProjectError(401, 'Operator session is no longer active.');
+      if (write) await requireOperatorActor(client, write.actor);
       const result = await run(client, state);
       await client.query('COMMIT');
       return result;
@@ -77,8 +78,8 @@ async function startPlanningModel(client: Client, project: string, basis: Planni
   const context = [{ id: project, name: 'Roadmap planning snapshot', updated_at: new Date().toISOString(),
     content: JSON.stringify(basis), roadmap_planning: 1 }];
   const encoded = JSON.stringify(context);
-  if (Buffer.byteLength(encoded) > 512 * 1024)
-    throw new ProjectError(400, 'The model planning input exceeds 512 KiB. Choose a narrower scope.');
+  const size = documentIssue('planning.context_snapshot', encoded, contextSnapshotBytes);
+  if (size) throw new ProjectError(400, size + ' Choose a narrower scope.');
   const { rows: [job] } = await client.query<{ id: string }>(
     `INSERT INTO public.jobs (project_id,workspace_id,assigned_agent_id,working_directory,job_type,executor,checkpoint_revision_id,
        title,prompt,context_snapshot,model,reasoning_effort,ai_profile${modern ? ',executor_contract_version' : ''})
@@ -88,11 +89,11 @@ async function startPlanningModel(client: Client, project: string, basis: Planni
   return { id: job.id, ai };
 }
 
-export function startRoadmapPlanning(project: string, input: unknown, session: string) {
+export function startRoadmapPlanning(project: string, input: unknown, actor: OperatorActor) {
   const request = reviewRequest.safeParse(input);
   if (!request.success) throw new ProjectError(400, 'Choose a valid planning scope, version and optional model profile.');
   const { selection, profile, previous_review_id } = request.data;
-  return plannerTransaction(project, session, async (client, state) => {
+  return plannerTransaction(project, { actor }, async (client, state) => {
     const writable = !state.readonly && !state.archived;
     if (profile) requireWritableProject(state);
     const started = performance.now();
@@ -106,8 +107,8 @@ export function startRoadmapPlanning(project: string, input: unknown, session: s
         throw new ProjectError(400, 'Re-evaluation requires the same scope and product version view.');
       basis.comparison = comparePlanningSnapshots({ id: previous.id!, basis: previous.basis }, current);
     }
-    if (Buffer.byteLength(JSON.stringify(basis)) > 512 * 1024)
-      throw new ProjectError(400, 'The planning input exceeds 512 KiB. Choose a narrower scope.');
+    const size = documentIssue('planning.basis', JSON.stringify(basis), contextSnapshotBytes);
+    if (size) throw new ProjectError(400, size + ' Choose a narrower scope.');
     const proposals = inspectPlanning(basis);
     const rules_ms = Math.round(performance.now() - started);
     const created_at = new Date().toISOString();
@@ -198,11 +199,11 @@ export function openRoadmapPlanning(project: string, review: string) {
   });
 }
 
-export function decideRoadmapPlanning(project: string, review: string, proposalId: string, input: unknown, session: string) {
+export function decideRoadmapPlanning(project: string, review: string, proposalId: string, input: unknown, actor: OperatorActor) {
   if (!z.uuid().safeParse(review).success) throw new ProjectError(400, 'Invalid planning review ID.');
   const decision = decisionRequest.safeParse(input);
   if (!decision.success) throw new ProjectError(400, 'Choose a valid planning decision.');
-  return plannerTransaction(project, session, async (client, state) => {
+  return plannerTransaction(project, { actor }, async (client, state) => {
     requireWritableProject(state);
     const run = await readRun(client, project, review);
     const { proposals } = proposalsFor(run);

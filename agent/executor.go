@@ -43,6 +43,7 @@ type executorCommand struct {
 	close    func()
 }
 type executorOutput struct {
+	validationTurn   bool
 	diagnostic       string
 	session, message string
 	usage            []usageEvent
@@ -59,34 +60,37 @@ type executorBilling struct {
 }
 
 type executorCapability struct {
-	Ollama   *ollamaReading    `json:"ollama,omitempty"`
-	Billing  *executorBilling  `json:"billing,omitempty"`
-	Status   string            `json:"status,omitempty"`
-	Reading  *quotaObservation `json:"quota_reading,omitempty"`
-	Version  int               `json:"version"`
-	Executor string            `json:"executor"`
-	Provider *string           `json:"provider"`
-	Roles    []string          `json:"roles"`
-	Profiles []string          `json:"profiles"`
-	Features []string          `json:"features"`
-	Tokens   string            `json:"tokens"`
-	Quota    string            `json:"quota"`
-	Models   []modelOption     `json:"models"`
+	ValidatePrivate bool              `json:"validate_private,omitempty"`
+	ValidateVersion int               `json:"validate_version,omitempty"`
+	Ollama          *ollamaReading    `json:"ollama,omitempty"`
+	Billing         *executorBilling  `json:"billing,omitempty"`
+	Status          string            `json:"status,omitempty"`
+	Reading         *quotaObservation `json:"quota_reading,omitempty"`
+	Version         int               `json:"version"`
+	Executor        string            `json:"executor"`
+	Provider        *string           `json:"provider"`
+	Roles           []string          `json:"roles"`
+	Profiles        []string          `json:"profiles"`
+	Features        []string          `json:"features"`
+	Tokens          string            `json:"tokens"`
+	Quota           string            `json:"quota"`
+	Models          []modelOption     `json:"models"`
 }
 
 type executorBinding struct {
-	MaxMicroUSD int64   `json:"max_api_microusd,omitempty"`
-	Version     int     `json:"version"`
-	Executor    string  `json:"executor"`
-	Provider    *string `json:"provider"`
-	Agent       string  `json:"agent_id"`
-	Role        string  `json:"job_type"`
-	Model       *string `json:"model"`
-	Reasoning   *string `json:"reasoning_effort"`
-	Profile     *string `json:"profile"`
-	Resume      *string `json:"resume_session_id"`
-	Key         *string `json:"session_key"`
-	Candidate   *string `json:"candidate"`
+	ValidationSHA256 string  `json:"validation_sha256,omitempty"`
+	MaxMicroUSD      int64   `json:"max_api_microusd,omitempty"`
+	Version          int     `json:"version"`
+	Executor         string  `json:"executor"`
+	Provider         *string `json:"provider"`
+	Agent            string  `json:"agent_id"`
+	Role             string  `json:"job_type"`
+	Model            *string `json:"model"`
+	Reasoning        *string `json:"reasoning_effort"`
+	Profile          *string `json:"profile"`
+	Resume           *string `json:"resume_session_id"`
+	Key              *string `json:"session_key"`
+	Candidate        *string `json:"candidate"`
 }
 
 func stringValue(v *string) string {
@@ -151,6 +155,16 @@ func (a jobAgent) discoverExecutors(configured *executorCapability, development,
 
 func (job assignment) adapter() executorAdapter {
 	b := job.Binding
+	if job.hasMilestonePlan() {
+		if !job.validMilestonePlan() {
+			return nil
+		}
+	} else if job.Type == "VALIDATE" && job.validationOrder() == nil {
+		return nil
+	}
+	if job.Type != "VALIDATE" && b != nil && b.ValidationSHA256 != "" {
+		return nil
+	}
 	if b == nil {
 		// Existing orders predate the versioned contract and have exactly one AI route.
 		if job.Executor == "codex" {
@@ -190,6 +204,9 @@ func (job assignment) adapter() executorAdapter {
 		if c.Version != b.Version || c.Executor != b.Executor || stringValue(c.Provider) != stringValue(b.Provider) {
 			continue
 		}
+		if job.Type == "VALIDATE" && (c.validationIssue() != "" || job.sealedCandidate() != nil && !c.ValidatePrivate) {
+			continue
+		}
 		if _, native := a.(codexAdapter); !native {
 			profile := stringValue(job.Profile)
 			if profile == "" {
@@ -206,7 +223,7 @@ func (job assignment) adapter() executorAdapter {
 			(job.Session != nil && (!has("resume") || job.Session.Extended && !has("extended"))) ||
 			(job.RoadmapPlanner && !has("planner")) || (job.ObserveTurns && !has("turns")) || (job.ObserveContext && !has("context")) ||
 			((job.RequireModelConfirmation || job.MilestoneReview != nil) && !has("confirmation")) ||
-			(job.codePackage() != nil && !has("commands")) ||
+			((job.codePackage() != nil || job.recoveryOrder() != nil) && !has("commands")) ||
 			(job.Model != "" && (!has("model") || !validModelName(job.Model))) ||
 			(job.Reasoning != "" && (!knownEffort.MatchString(job.Reasoning) || job.Executor != "ollama" && !has("reasoning"))) {
 			return nil
@@ -223,7 +240,10 @@ func (job assignment) adapter() executorAdapter {
 }
 
 func (job assignment) authorizedFor(agent string) bool {
-	return job.Binding == nil || strings.EqualFold(job.Binding.Agent, agent) && job.adapter() != nil
+	if job.Binding == nil {
+		return job.Type != "VALIDATE"
+	}
+	return strings.EqualFold(job.Binding.Agent, agent) && job.adapter() != nil
 }
 
 func executeAssignment(workspace *os.File, dir string, job assignment, cancelled func() bool, started func(int), capture func(string, []byte)) *jobResult {

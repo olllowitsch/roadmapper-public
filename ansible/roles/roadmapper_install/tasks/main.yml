@@ -30,15 +30,12 @@
   ansible.builtin.set_fact:
     rm_settings: "{{ rm_validated.stdout | from_json }}"
 
-- name: Detect a reserved installation for read-only schema preflight
-  ansible.builtin.stat:
-    path: "{{ rm_config }}/install.json"
-  register: rm_reserved_install
-
-- name: Detect the reserved PostgreSQL identity for dedicated resume
-  ansible.builtin.stat:
-    path: "{{ rm_config }}/database-id"
-  register: rm_reserved_database
+- name: Verify the V4 installation payload and require unused installation paths before changes
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/host.py", check-install, "{{ rm_payload }}"]
+    stdin: "{{ rm_settings | to_json }}"
+  check_mode: false
+  changed_when: false
 
 - name: Probe the selected shared-host PostgreSQL server and check for collisions
   ansible.builtin.command:
@@ -47,31 +44,16 @@
   register: rm_shared_pg
   changed_when: false
   check_mode: false
-  when: (not ansible_check_mode or rm_reserved_install.stat.exists) and rm_settings.host_mode == 'shared'
+  when: not ansible_check_mode and rm_settings.host_mode == 'shared'
 
 - name: Use the detected PostgreSQL version and cluster identity
   ansible.builtin.set_fact:
     rm_settings: "{{ rm_settings | combine(rm_shared_pg.stdout | from_json) }}"
-  when: (not ansible_check_mode or rm_reserved_install.stat.exists) and rm_settings.host_mode == 'shared'
-
-- name: Verify the V3 installation payload and the existing release binding before changes
-  ansible.builtin.command:
-    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/host.py", check-install, "{{ rm_payload }}"]
-    stdin: "{{ rm_settings | to_json }}"
-  check_mode: false
-  changed_when: false
+  when: not ansible_check_mode and rm_settings.host_mode == 'shared'
 
 - name: Check required packages and plan any explicitly authorized additions
   ansible.builtin.include_tasks: packages.yml
   when: not ansible_check_mode
-
-- name: Validate an existing dedicated database before changing the installation
-  ansible.builtin.command:
-    argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/database.py", preflight]
-    stdin: "{{ rm_settings | to_json }}"
-  check_mode: false
-  changed_when: false
-  when: rm_settings.host_mode == 'dedicated' and rm_reserved_database.stat.exists
 
 - name: Verify the configured TLS certificate, key and trust before reservation
   ansible.builtin.command:
@@ -80,22 +62,12 @@
   changed_when: false
   when: not ansible_check_mode and 'openssl' not in rm_missing
 
-- name: Check if the selected dedicated cluster already accepts connections
-  ansible.builtin.command:
-    argv: [runuser, -u, postgres, "--", "{{ rm_pg_bin }}/pg_isready", -q, -d, postgres, -U, postgres,
-           -h, "{{ rm_settings.socket }}", -p, "{{ rm_settings.pg_port | string }}"]
-  register: rm_prepared_pg
-  changed_when: false
-  failed_when: rm_prepared_pg.rc not in [0, 1, 2]
-  when: not ansible_check_mode and rm_settings.install_packages and not rm_bootstrap_pg
-
-- name: Check the prepared dedicated PostgreSQL server before reservation
+- name: Require an accessible collision-free prepared PostgreSQL server before reservation
   ansible.builtin.command:
     argv: ["{{ ansible_playbook_python }}", "{{ rm_helper }}/database.py", preflight]
     stdin: "{{ rm_settings | to_json }}"
   changed_when: false
-  when: not ansible_check_mode and rm_settings.host_mode == 'dedicated' and not rm_reserved_database.stat.exists and
-        (not rm_settings.install_packages or (rm_prepared_pg.rc | default(1)) == 0)
+  when: not ansible_check_mode and rm_settings.host_mode == 'dedicated' and not rm_bootstrap_pg
 
 - name: Install the validated release
   ansible.builtin.import_tasks: install.yml

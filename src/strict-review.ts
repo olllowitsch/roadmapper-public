@@ -93,7 +93,18 @@ function completePass(data: z.infer<typeof receipt>) {
   return data.state === 'pass' && !!data.profile && !!data.logs && !!data.inventory && !!data.manifest &&
     data.go === 5 && data.cases.join(',') === 'pending,ready,cancel' && data.node === expected &&
     (data.node_expected === undefined) === (data.node_suite === undefined) &&
-    data.stages['strict-go']?.exit === 0 && data.stages['strict-node']?.exit === 0;
+    data.stages['strict-go']?.exit === 0 && data.stages['strict-node']?.exit === 0 &&
+    Object.values(data.stages).every(stage => stage.exit === 0);
+}
+
+// A signed verdict by itself does not establish a software failure.
+// Signals, timeouts and reserved infrastructure exits are technical outcomes.
+function completeFailure(data: z.infer<typeof receipt>) {
+  return data.state === 'fail' && !!data.profile && !!data.logs && !!data.inventory && !!data.manifest &&
+    (data.binding.version === 1 || data.node_expected !== undefined && data.node_suite !== undefined) &&
+    Object.entries(data.stages).some(([name, stage]) =>
+      ['offline-install', 'strict-go', 'strict-node'].includes(name) &&
+      stage.exit > 0 && stage.exit !== 124 && stage.exit !== 125);
 }
 
 export type StrictIdentity = Omit<StrictReviewBinding, 'version'> & { base: string };
@@ -103,12 +114,13 @@ export function strictEvidence(markers: ReturnType<typeof criterionMarkers>, sta
   const pair = status && typeof status === 'object' && 'comparison' in status ? status.comparison : undefined;
   const paired = markers.service === 'M60.290';
   const evidence = paired ? status : pair ? pair.candidate : status;
-  if (evidence?.state !== 'pass') return evidence;
+  if (evidence?.state !== 'pass' && evidence?.state !== 'fail') return evidence;
   if (markers.conflict) return { state: 'blocked', reason: 'Personal and service checks require separate criteria.' };
   if (!identity) return invalid;
   const { base, ...common } = identity;
   const candidate = receipt.safeParse(pair ? pair.candidate : status).data;
-  if (!candidate || !completePass(candidate)) return invalid;
+  if (!candidate || candidate.state !== evidence.state ||
+      !(completePass(candidate) || completeFailure(candidate))) return invalid;
   if (!pair) return !paired && isDeepStrictEqual(candidate.binding, { ...common, version: 1 }) ? evidence : invalid;
   const binding = candidate.binding;
   if (binding.version !== 2 || !binding.base.startsWith(base + ':') ||
@@ -152,6 +164,7 @@ export function strictStatus(input: StrictReviewReport | undefined, expected: St
     }
     if (data.state !== 'pass' && data.node !== 0 && data.node !== legacyNodeCount) return invalid;
     if (data.state === 'pass' && !completePass(data)) return invalid;
+    if (data.state === 'fail' && !completeFailure(data)) return invalid;
     return data;
   } catch {
     return invalid;

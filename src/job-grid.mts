@@ -8,6 +8,8 @@ type StartResolution = ReturnType<typeof import('./ai-profiles.js').parseStartRe
 export type Job = JobReviewEvidence & {
   id: string;
   title: string;
+  waiting_for_input?: boolean;
+  validation_summary?: { counts: Record<string, number>; historical?: boolean };
   status: string;
   job_type: string;
   tokens?: ReturnType<typeof import('./usage.js').jobTokens>;
@@ -21,12 +23,13 @@ export type Job = JobReviewEvidence & {
   observed?: import('./turn-evidence.js').TurnEvidence | { status: 'unknown' | 'not_applicable' };
   workspace_id: string;
   imported_history?: boolean;
-  package_execution?: import('./code-packages.js').PackageBinding | null;
-  package_evidence?: Pick<ReturnType<typeof import('./code-packages.js').packageEvidence>, 'verified' | 'detail' | 'report'> &
-    { output_candidate: string | null };
+  // Legacy history can contain package metadata. It grants no actions.
+  package_execution?: object | null;
+  package_decision?: { verdict: string; cause: string } | null;
   package_state?: string | null;
   parent_job_id?: string | null;
   git_operation_id?: string | null;
+  milestone_run_id?: string;
   assigned_agent_id?: string;
   codex_profile?: string | null;
   session_id?: string | null;
@@ -108,17 +111,23 @@ export function modelDisplay(job: Job) {
 
 export const label = (status: string) => status.charAt(0).toUpperCase() + status.slice(1);
 export const isActive = (job: Pick<Job, 'status'>) => job.status === 'queued' || job.status === 'running';
-export function jobStatusLabel(job: Pick<Job, 'status' | 'cancel_requested_at'> & { executor?: string }, hasIsolatedTest = false): string {
+export function jobStatusLabel(job: Pick<Job, 'status' | 'cancel_requested_at'> & { executor?: string; waiting_for_input?: boolean }, hasIsolatedTest = false): string {
   if (isActive(job) && job.cancel_requested_at) return 'Cancellation requested';
+  if (job.status === 'queued' && job.waiting_for_input) return 'Waiting for operator input';
   if (hasIsolatedTest && job.status === 'completed') return job.executor === 'codex' ? 'Completed · Codex succeeded' : 'Completed · Executor succeeded';
   return label(job.status);
 }
-type StatusJob = Pick<Job, 'job_type' | 'status' | 'cancel_requested_at' | 'package_state' | 'package_execution'> & JobReviewEvidence;
+type StatusJob = Pick<Job, 'job_type' | 'status' | 'cancel_requested_at' | 'package_state' | 'package_decision' | 'package_execution'> & JobReviewEvidence;
 
 export function visualJobStatus(job: StatusJob) {
+  if (job.job_type === 'VALIDATE') return { status: job.status, title: 'VALIDATE · ' + jobStatusLabel(job) };
   if (job.job_type === 'REVIEW') return visualReviewStatus(job);
   if (job.package_state === 'stale') return { status: 'unverified', title: 'Historical package evidence · Recheck required.' };
   if (job.package_execution && job.status === 'completed') {
+    if (job.package_state === 'blocked' && job.package_decision?.verdict === 'FAIL')
+      return { status: 'failed', title: 'CODE package test failed · Process completed.' };
+    if (job.package_state === 'blocked' && job.package_decision?.verdict === 'BLOCKED')
+      return { status: 'blocked', title: 'CODE package blocked · ' + job.package_decision.cause };
     if (job.package_state === 'blocked') return { status: 'blocked', title: 'CODE package verification blocked.' };
     if (job.package_state === 'paused') return { status: 'passed', title: 'Package verified · Workflow paused.' };
     if (job.package_state === 'advanced' || job.package_state === 'finished')
@@ -129,6 +138,7 @@ export function visualJobStatus(job: StatusJob) {
 
 function visualReviewStatus(job: StatusJob) {
   if (job.status !== 'completed') return { status: job.status, title: jobStatusLabel(job) };
+  if (job.reviewed_code) return { status:job.status, title:'Advisory REVIEW of CODE '+job.reviewed_code };
   if (job.milestone_status) {
     const count = job.review_pass;
     const display = {
@@ -186,7 +196,8 @@ function latestCompletion(rows: readonly Job[]) {
 // taking the newest remaining rows, then preserve that chronological order.
 export function jobSnapshot(rows: readonly Job[]) {
   const latest = latestCompletion(rows);
-  const eligible = rows.filter(job => job.git_operation_id && (job.job_type === 'CODE' || job.job_type === 'REVIEW'));
+  const eligible = rows.filter(job => (job.git_operation_id || job.milestone_run_id) &&
+    ['CODE','REVIEW','VALIDATE'].includes(job.job_type));
   const primary = eligible.findLast(job => job.job_type === 'CODE' && !job.parent_job_id);
   const keep = new Set(eligible.filter(job => job === primary || job.status === 'running' || job.id === latest));
   for (let i = eligible.length - 1; i >= 0 && keep.size < 5; i--) keep.add(eligible[i]);
@@ -194,6 +205,13 @@ export function jobSnapshot(rows: readonly Job[]) {
 }
 
 const pad = (value: number | bigint) => String(value).padStart(2, '0');
+
+export function validationSummaryText({ counts, historical }: NonNullable<Job['validation_summary']>) {
+  const { PASS = 0, FAIL = 0, BLOCKED = 0, OPEN = 0 } = counts;
+  const total = PASS + FAIL + BLOCKED + OPEN;
+  return (historical ? 'Historical · ' : '') +
+    [PASS + '/' + total + ' PASS', FAIL + ' FAIL', BLOCKED + ' BLOCKED', OPEN + ' OPEN'].join(' · ');
+}
 
 export function localTime(value: string | null): string {
   if (!value) return missing;
@@ -321,6 +339,11 @@ export function mountJobGrid(projectId: string, host: HTMLElement, titleFilterEr
         return value;
       },
     },
+    {
+      key: 'validation_summary', caption: 'VALIDATE · checkpoints', width: 355, sortable: false, filterable: false,
+      value: row => row.job_type === 'VALIDATE' && row.validation_summary
+        ? validationSummaryText(row.validation_summary) : '',
+    },
     { key: 'executor', caption: 'Executor', width: 78 },
     { key: 'provider', caption: 'Provider', width: 96, value: row => row.resolved_provider ?? row.provider ?? (row.executor === 'shell' ? 'N/A' : 'Unknown') },
     { key: 'created_at', caption: 'Created', width: 155, render: ({ row }) => localTime(row.created_at) },
@@ -388,7 +411,7 @@ export function mountJobGrid(projectId: string, host: HTMLElement, titleFilterEr
   let visible: readonly Job[] = [];
   let requested: { id: string; fromTree: boolean } | undefined;
   let selected = '';
-  // Compare complete revision snapshots, never filtered/sorted results.
+  // Compare complete job lists, never filtered/sorted results.
   const known = new Set<string>();
   let initialized = false;
   const pending = new Set<string>();
@@ -430,7 +453,7 @@ export function mountJobGrid(projectId: string, host: HTMLElement, titleFilterEr
       mode: 'client',
       async load(query, signal) {
         const result = await provider.load(query, signal);
-        // The Jobs view shows the whole revision without paging.
+        // The Jobs view shows the whole run or revision without paging.
         return { ...result, rows: result.matchingRows ?? result.rows };
       },
     },

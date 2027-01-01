@@ -35,7 +35,8 @@ export function mountContexts(): (project?: Project) => void {
       : '', changed);
   }
 
-  function showEditor(document?: ContextDocument, creating = false): void {
+  function showEditor(document?: typeof opened, creating = false): void {
+    delete form.dataset.dirty;
     list.value = document?.id ?? '';
     name.value = document?.name ?? '';
     content.value = document?.content ?? '';
@@ -130,7 +131,13 @@ export function mountContexts(): (project?: Project) => void {
     }
   }
 
+  form.addEventListener('discard', () => {
+    showEditor(opened);
+    feedback(message, '');
+  });
+  const discard = () => !form.dataset.dirty || window.confirm('Discard unsaved document changes?');
   list.addEventListener('change', async () => {
+    if (!discard()) { list.value = opened?.id ?? ''; return; }
     const id = list.value;
     const project = current;
     const requestGeneration = ++generation;
@@ -154,6 +161,7 @@ export function mountContexts(): (project?: Project) => void {
   });
 
   create.addEventListener('click', () => {
+    if (!discard()) return;
     ++generation;
     feedback(message, '');
     openingDocumentId = '';
@@ -171,6 +179,7 @@ export function mountContexts(): (project?: Project) => void {
     if (!project || project.archived || project.readonly || fieldset.disabled || form.hidden) return;
     const requestGeneration = ++generation;
     create.disabled = list.disabled = fieldset.disabled = true;
+    form.dataset.saving = 'true';
     pendingFeedback(message, 'Saving document…');
     try {
       const updated = await request<ContextDocument>(project, opened?.id, {
@@ -188,6 +197,7 @@ export function mountContexts(): (project?: Project) => void {
       if (requestGeneration !== generation) return;
       feedback(message, (error as Error).message, true);
     } finally {
+      delete form.dataset.saving;
       if (requestGeneration === generation) create.disabled = list.disabled = fieldset.disabled = false;
     }
   });

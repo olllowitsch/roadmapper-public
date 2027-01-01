@@ -26,13 +26,17 @@ export function mountBacklog() {
   const provider = new LocalGridDataProvider<Row>([], columns);
   let visible: readonly Row[] = [];
   const grid = new DataGrid<Row>({
-    target: host, rowKey: 'id', columns, data: provider, paging: { pageSize: 25 },
+    target: host, rowKey: 'id', layout: 'fill', columnWidthStorageKey: 'roadmapper:backlog', columns, data: provider, paging: { pageSize: 25 },
     onLoad: result => { visible = result.rows; },
     messages: { empty: 'No matching backlog entries' },
     selection: { mode: 'single', showCheckboxes: false, preserveOnQueryChange: true },
     onSelectionChange: ({ keys }) => {
       const key = keys.values().next().value;
-      if (key && current && key !== revisions[0]?.id) void openEntry(current, String(key));
+      if (key && current && key !== revisions[0]?.id) {
+        if (mayReplaceEntry()) void openEntry(current, String(key));
+        else if (revisions.length) grid.selectRow(revisions[0].id);
+        else grid.clearSelection();
+      }
     },
   });
   let current: Project | undefined;
@@ -50,10 +54,15 @@ export function mountBacklog() {
     return response.json();
   }
 
-  const transfer = panel.querySelector<HTMLDetailsElement>('#backlog-transfer')!;
+  const transfer = panel.querySelector<HTMLElement>('#backlog-transfer')!;
   const transferForm = transfer.querySelector('form')!;
   const entries = transferForm.querySelector<HTMLSelectElement>('[name=entries]')!;
   const milestone = transferForm.querySelector<HTMLSelectElement>('[name=milestone]')!;
+  function mayReplaceEntry() {
+    return !form.dataset.dirty || window.confirm('Discard unsaved backlog entry changes?');
+  }
+  transferForm.oninput = () => { transferForm.dataset.dirty = 'true'; };
+  transferForm.addEventListener('discard', () => transferForm.reset());
   function renderTransfer() {
     transfer.hidden = !writable() || !list?.entries.length || !list.targets.some(t => t.kind === 'milestone');
     entries.replaceChildren(...(list?.entries ?? []).map(row => new Option(
@@ -64,6 +73,11 @@ export function mountBacklog() {
   transferForm.onsubmit = async event => {
     event.preventDefault();
     if (!current || !list || !writable() || content.inert || transfer.inert) return;
+    if (form.dataset.dirty) {
+      feedback(message, 'Save or cancel entry changes before transferring entries.', true);
+      return;
+    }
+    transferForm.dataset.saving = 'true';
     const project = current;
     const token = ++generation;
     const data = new FormData(transferForm);
@@ -76,19 +90,21 @@ export function mountBacklog() {
             id: row.id, revision: row.transfer_source_revision ?? row.revision,
           })) }) });
       if (token !== generation) return;
-      transfer.open = false;
       transferForm.reset();
+      delete transferForm.dataset.dirty;
       await load();
       if (current === project && !message.textContent) feedback(message, 'Entries transferred to Concept checkpoint.');
     } catch (error) {
       if (token === generation) feedback(message, (error as Error).message, true);
     } finally {
+      delete transferForm.dataset.saving;
       if (current === project) content.inert = false;
     }
   };
 
   const editable = ['category','title','description','origin','priority','status'] as const;
   function show(entry?: BacklogEntry) {
+    delete form.dataset.dirty;
     form.reset();
     id.value = entry?.id ?? '';
     id.readOnly = !!entry;
@@ -116,6 +132,7 @@ export function mountBacklog() {
   async function openEntry(project: Project, key: string) {
     const token = ++generation;
     feedback(message, '');
+    delete form.dataset.dirty;
     form.hidden = true;
     revisions = [];
     try {
@@ -133,6 +150,7 @@ export function mountBacklog() {
     const token = ++generation;
     loading = true;
     revisions = [];
+    delete form.dataset.dirty;
     form.hidden = true;
     transfer.inert = create.disabled = reload.disabled = host.inert = true;
     grid.clearSelection();
@@ -155,8 +173,19 @@ export function mountBacklog() {
     }
   }
 
-  reload.onclick = () => void load();
+  form.addEventListener('discard', () => {
+    if (revisions.length) showHistory();
+    else { form.reset(); form.hidden = true; }
+    feedback(message, '');
+  });
+  reload.onclick = () => {
+    if ((form.dataset.dirty || transferForm.dataset.dirty) && !window.confirm('Discard unsaved backlog changes and reload?')) return;
+    delete transferForm.dataset.dirty;
+    transferForm.reset();
+    void load();
+  };
   create.onclick = () => {
+    if (!mayReplaceEntry()) return;
     ++generation;
     grid.clearSelection();
     revisions = [];
@@ -164,16 +193,20 @@ export function mountBacklog() {
     show();
     form.querySelector<HTMLElement>('[name=title]')!.focus();
   };
-  history.onchange = () => show(revisions.find(item => item.revision === Number(history.value)));
+  history.onchange = () => {
+    if (!mayReplaceEntry()) { history.value = String(revisions[0].revision); return; }
+    show(revisions.find(item => item.revision === Number(history.value)));
+  };
   form.onsubmit = async event => {
     event.preventDefault();
-    if (!current || !list || fields.disabled || !writable()) return;
+    if (!current || !list || fields.disabled || content.inert || !writable()) return;
     const token = ++generation;
     const entry = revisions[0];
     const data = Object.fromEntries(new FormData(form));
     const target = list.targets.find(t => t.id === data.assignment);
     delete data.assignment;
     if (entry || !data.id) delete data.id;
+    form.dataset.saving = 'true';
     feedback(message, 'Saving entry…');
     transfer.inert = fields.disabled = create.disabled = reload.disabled = history.disabled = host.inert = true;
     try {
@@ -188,7 +221,13 @@ export function mountBacklog() {
       list.entries = list.entries.filter(row => row.id !== result.id).concat({
         ...result, transfer_source_revision: transferRevision ? transferRevision.revision - 1 : null,
       });
+      const pending = new Set(Array.from(entries.selectedOptions, option => option.value));
+      const targetId = milestone.value;
       renderTransfer();
+      if (transferForm.dataset.dirty) {
+        for (const option of entries.options) option.selected = pending.has(option.value);
+        milestone.value = targetId;
+      }
       provider.setRows(list.entries);
       await grid.reload();
       if (generation !== token) return;
@@ -199,17 +238,26 @@ export function mountBacklog() {
     } catch (error) {
       if (generation === token) feedback(message, (error as Error).message, true);
     } finally {
+      delete form.dataset.saving;
       if (generation === token) transfer.inert = fields.disabled = create.disabled = history.disabled = reload.disabled = host.inert = false;
     }
   };
+  window.addEventListener('backlog-changed', event => {
+    if ((event as CustomEvent<string>).detail !== current?.id || !list) return;
+    if (form.dataset.dirty || transferForm.dataset.dirty || form.dataset.saving || transferForm.dataset.saving) {
+      feedback(message, 'A suggestion was added. Save or discard your draft, then reload the backlog.');
+    } else void load();
+  });
   new MutationObserver(() => { if (!panel.hidden && !list) void load(); }).observe(panel, { attributes: true, attributeFilter: ['hidden'] });
   return (project?: Project) => {
     if (current?.id === project?.id && current?.readonly === project?.readonly && current?.archived === project?.archived) return;
     current = project;
     ++generation;
     list = undefined;
+    delete transferForm.dataset.dirty;
+    delete form.dataset.dirty;
     transferForm.reset();
-    transfer.open = transfer.inert = content.inert = false;
+    transfer.inert = content.inert = false;
     renderTransfer();
     revisions = [];
     loading = history.disabled = reload.disabled = host.inert = false;

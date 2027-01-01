@@ -1,3 +1,4 @@
+import { parseTestProbe, type ProbeGate } from './execution-readiness.js';
 import { capabilities } from './executors.js';
 import { saveContext } from './session-context.js';
 import { saveQuota } from './quota.js';
@@ -42,11 +43,11 @@ export async function handleAgent(request: IncomingMessage, response: ServerResp
     const body = await readFields(request, response, reporting ? 'Agent result' : 'Agent');
     if (!body) return;
     if (!body.fields || typeof body.fields !== 'object' || Array.isArray(body.fields)) {
-      throw new ProjectError(400, 'Invalid agent data.');
+      throw new ProjectError(400,'Invalid agent data.');
     }
-    const fields = body.fields as Record<string, unknown>;
-    if (typeof fields.agent_id !== 'string') throw new ProjectError(400, 'Invalid agent data.');
-    validateId(fields.agent_id, 'agent');
+    const fields = body.fields as Record<string,unknown>;
+    if (typeof fields.agent_id !== 'string') throw new ProjectError(400,'Invalid agent data.');
+    validateId(fields.agent_id,'agent');
     const agent = fields.agent_id.toLowerCase();
     if (reporting) {
       if (fields.event === 'workspace_path_checked') {
@@ -85,7 +86,9 @@ export async function handleAgent(request: IncomingMessage, response: ServerResp
     }
     const { agent_version, os_info, accept_jobs, accept_codex, manage_jobs, accept_git, accept_code, accept_review_resume, accept_codex_profiles, accept_development, accept_review_environment, accept_isolated_tests, accept_isolated_lifecycle, accept_revision_restart, accept_set_aside, manage_acceptance, accept_release, accept_verified_main, accept_workspace_path_check } = fields;
     const matrix = capabilities.safeParse(fields.executors === undefined ? [] : fields.executors);
-    if (!matrix.success || Object.keys(fields).some(key => !['executors', 'accept_milestone_review', 'accept_roadmap_planner', 'accept_code_packages', 'accept_project_import', 'accept_project_export', 'accept_administrative_tests', 'accept_development_review', 'accept_model_escalation', 'accept_extended_sessions', 'accept_checkpoint_sessions', 'accept_coherent_prompt', 'accept_large_prompt', 'health', 'agent_id', 'agent_version', 'os_info', 'accept_jobs', 'accept_codex', 'manage_jobs', 'accept_git', 'accept_code', 'accept_review_resume', 'accept_codex_profiles', 'accept_development', 'accept_review_environment', 'accept_review_comparison', 'accept_code_base', 'accept_isolated_tests', 'accept_isolated_lifecycle', 'accept_revision_restart', 'accept_set_aside', 'manage_acceptance', 'accept_release', 'accept_verified_main', 'accept_git_recovery', 'accept_initial_git_retry', 'accept_private_batch', 'accept_workspace_path_check'].includes(key)) ||
+    if ((fields.accept_milestone_run!==undefined && typeof fields.accept_milestone_run!=='boolean') ||
+        (fields.accept_milestone_plan!==undefined && typeof fields.accept_milestone_plan!=='boolean') || !matrix.success || Object.keys(fields).some(key => !['accept_milestone_run','accept_milestone_plan','accept_test_probe', 'executors', 'accept_milestone_review', 'accept_roadmap_planner', 'accept_code_packages', 'accept_project_import', 'accept_project_export', 'accept_administrative_tests', 'accept_development_review', 'accept_model_escalation', 'accept_extended_sessions', 'accept_checkpoint_sessions', 'accept_coherent_prompt', 'accept_large_prompt', 'health', 'agent_id', 'agent_version', 'os_info', 'accept_jobs', 'accept_codex', 'manage_jobs', 'accept_git', 'accept_code', 'accept_review_resume', 'accept_codex_profiles', 'accept_development', 'accept_review_environment', 'accept_review_comparison', 'accept_code_base', 'accept_isolated_tests', 'accept_isolated_lifecycle', 'accept_revision_restart', 'accept_set_aside', 'manage_acceptance', 'accept_release', 'accept_verified_main', 'accept_git_recovery', 'accept_initial_git_retry', 'accept_private_batch', 'accept_workspace_path_check'].includes(key)) ||
+        (fields.accept_test_probe !== undefined && typeof fields.accept_test_probe !== 'boolean') ||
         (fields.accept_milestone_review !== undefined && typeof fields.accept_milestone_review !== 'boolean') ||
         (fields.accept_code_packages !== undefined && typeof fields.accept_code_packages !== 'boolean') ||
         (fields.accept_project_import !== undefined && typeof fields.accept_project_import !== 'boolean') ||
@@ -133,19 +136,25 @@ export async function handleAgent(request: IncomingMessage, response: ServerResp
           await client.query('UPDATE public.agents SET administrative_test_capability=$2 WHERE id=$1 AND administrative_test_capability IS DISTINCT FROM $2',
             [agent, fields.accept_administrative_tests === true]);
         }
-        const job = accept_jobs === true ? await reserveJob(client, agent, accept_codex === true, manage_jobs === true, accept_code === true, accept_review_resume === true, accept_codex_profiles === true, accept_isolated_lifecycle === true, accept_development === true, accept_review_environment === true && fields.accept_review_comparison === true, fields.accept_coherent_prompt === true, fields.accept_code_base === true, fields.accept_checkpoint_sessions === true, fields.accept_extended_sessions === true, fields.accept_model_escalation === true, fields.accept_development_review === true, fields.accept_administrative_tests === true, fields.accept_code_packages === true, fields.accept_roadmap_planner === true, fields.accept_milestone_review === true, fields.executors === undefined ? undefined : matrix.data, fields.accept_large_prompt === true) : undefined;
+        const gate: ProbeGate = {
+          supported: fields.accept_test_probe === true,
+          sample: parseTestProbe((fields.health as { test_probe?: unknown } | undefined)?.test_probe),
+        };
+        const job = accept_jobs === true ? await reserveJob(client, agent, accept_codex === true, manage_jobs === true,
+          accept_code === true, fields.accept_roadmap_planner === true,
+          fields.executors === undefined ? undefined : matrix.data, fields.accept_large_prompt === true, gate, fields.accept_milestone_plan === true, fields.accept_milestone_run === true) : undefined;
         if (manage_jobs !== true) return job ? { job } : undefined;
         const cancellations = await pendingCancellations(client, agent);
         const acceptanceEnabled = manage_acceptance === true && await hasAcceptanceSchema(client);
         const git_operation = accept_git === true
-          ? (acceptanceEnabled ? await dispatchAcceptance(client, agent, fields.accept_private_batch === true) : undefined)
+          ? (acceptanceEnabled && fields.accept_milestone_plan===true ? await dispatchAcceptance(client, agent, fields.accept_milestone_run===true) : undefined)
              ?? (accept_release === true && await hasReleaseSchema(client) ? await dispatchRelease(client, agent) : undefined)
-             ?? await dispatchGitOperation(client, agent, accept_revision_restart === true, accept_set_aside === true, accept_verified_main === true, fields.accept_git_recovery === true, fields.accept_private_batch === true, fields.accept_initial_git_retry === true)
+             ?? (fields.accept_milestone_plan===true ? await dispatchGitOperation(client, agent, fields.accept_milestone_run===true) : undefined)
           : undefined;
         const cleanups = acceptanceEnabled ? await pendingStdoutCleanup(client, agent) : [];
         const storage_paths = await storagePaths(client, agent, fields.health);
-        return (job || cancellations.length || git_operation || cleanups.length || storage_paths)
-          ? { job, cancellations, git_operation, storage_paths, ...(cleanups.length ? { stdout_cleanups: cleanups } : {}) } : undefined;
+        return (job || gate?.request || cancellations.length || git_operation || cleanups.length || storage_paths)
+          ? { job, test_probe: gate?.request, cancellations, git_operation, storage_paths, ...(cleanups.length ? { stdout_cleanups: cleanups } : {}) } : undefined;
       });
     if (!confirmed) return deny();
     const workspace_path_check = accept_workspace_path_check === true ? nextWorkspacePathCheck(agent, agentDigest(token)) : undefined;

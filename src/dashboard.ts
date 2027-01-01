@@ -3,9 +3,10 @@ import { withDatabase } from './database.js';
 import { readHostHealth, worstHealth, type HealthStatus } from './health.js';
 
 type RevisionTarget = { project_version_id: string; milestone_id: string; checkpoint_id: string; revision_id: string };
-export type DashboardTarget = RevisionTarget & { job?: string };
+export type DashboardTarget = { project_version_id: string; milestone_id: string; checkpoint_id: string | null;
+  revision_id: string | null; milestone_run_id?: string | null; job?: string };
 type ActiveCheckpoint = RevisionTarget & { label: string; ready: boolean };
-type DashboardJob = RevisionTarget & JobReviewEvidence & { id: string; title: string; status: string; job_type: string;
+type DashboardJob = DashboardTarget & JobReviewEvidence & { waiting_for_input?:boolean; id: string; title: string; status: string; job_type: string;
   cancel_requested_at: string | null; agent: string; started_at: string | null; finished_at: string | null };
 type ProjectCard = { id: string; name: string; readonly: boolean; accepted: number; total: number;
   active: ActiveCheckpoint[]; health: HealthStatus; jobs: DashboardJob[] };
@@ -24,6 +25,17 @@ export function readDashboard() {
 
     // Latest overall definition per stable checkpoint for progress. An earlier product
     // version may still own the active development revision.
+    // A Git inspection can be ready before VALIDATE. Only a current decision
+    // with no outstanding work allows the operator to accept the milestone.
+    const milestones = (await client.query("SELECT to_regclass('public.milestone_runs') IS NOT NULL AS available")).rows[0].available;
+    const ready = milestones
+      ? `EXISTS (SELECT 1 FROM public.milestone_runs run
+          WHERE run.milestone_id=v.milestone_id AND run.version_id=v.project_version_id
+            AND run.stage='decision' AND run.candidate IS NOT NULL AND NOT run.paused AND NOT run.stopped
+            AND run.plan->'checkpoints' @> jsonb_build_array(jsonb_build_object('revision',v.revision_id))
+            AND NOT EXISTS (SELECT FROM public.jobs j WHERE j.milestone_run_id=run.id AND j.status IN ('queued','running')))`
+      : `EXISTS (SELECT 1 FROM public.git_operations g JOIN public.checkpoint_acceptances a
+          ON a.git_operation_id=g.id WHERE g.revision_id=v.revision_id AND a.state='ready')`;
     const checkpoints = await client.query<ActiveCheckpoint & { project_id: string; latest: boolean; status: string }>(`
       WITH versions AS (
         SELECT m.project_id, pv.id AS project_version_id, m.id AS milestone_id, c.id AS checkpoint_id, r.id AS revision_id, cv.status,
@@ -38,8 +50,7 @@ export function readDashboard() {
           ORDER BY revision_number DESC LIMIT 1) r ON true WHERE NOT p.archived
       )
       SELECT project_id, project_version_id, milestone_id, checkpoint_id, revision_id, status, label, latest,
-        EXISTS (SELECT 1 FROM public.git_operations g JOIN public.checkpoint_acceptances a
-        ON a.git_operation_id=g.id WHERE g.revision_id=v.revision_id AND a.state='ready') AS ready
+        ${ready} AS ready
       FROM versions v WHERE latest OR status='in_progress' ORDER BY milestone_number, checkpoint_number, sequence_number`);
     for (const { project_id, latest, status, ...checkpoint } of checkpoints.rows) {
       const card = cards.get(project_id)!;
@@ -57,18 +68,20 @@ export function readDashboard() {
 
     const jobs = await client.query<DashboardJob & { project_id: string }>(`
       SELECT p.id AS project_id, j.id, j.title, j.status, j.job_type, j.started_at, j.finished_at, j.cancel_requested_at, a.name AS agent,
-        cv.project_version_id, c.milestone_id, c.id AS checkpoint_id, r.id AS revision_id
+        ${milestones ? 'coalesce(mr.version_id,cv.project_version_id) AS project_version_id, coalesce(mr.milestone_id,c.milestone_id) AS milestone_id, mr.id AS milestone_run_id'
+          : 'cv.project_version_id, c.milestone_id'}, c.id AS checkpoint_id, r.id AS revision_id
       FROM public.projects p CROSS JOIN LATERAL (
         (SELECT id, title, status, job_type, created_at, started_at, finished_at, assigned_agent_id, checkpoint_revision_id,
-          cancel_requested_at
+          cancel_requested_at${milestones ? ', milestone_run_id' : ''}
           FROM public.jobs source WHERE project_id=p.id AND status IN ('queued','running'))
         UNION ALL
         (SELECT id, title, status, job_type, created_at, started_at, finished_at, assigned_agent_id, checkpoint_revision_id,
-          cancel_requested_at
+          cancel_requested_at${milestones ? ', milestone_run_id' : ''}
           FROM public.jobs source WHERE project_id=p.id AND status NOT IN ('queued','running')
           ORDER BY finished_at DESC NULLS LAST, created_at DESC, id LIMIT 5)
-      ) j JOIN public.checkpoint_revisions r ON r.id=j.checkpoint_revision_id
-      JOIN public.checkpoint_versions cv ON cv.id=r.checkpoint_version_id JOIN public.checkpoints c ON c.id=cv.checkpoint_id
+      ) j LEFT JOIN public.checkpoint_revisions r ON r.id=j.checkpoint_revision_id
+      LEFT JOIN public.checkpoint_versions cv ON cv.id=r.checkpoint_version_id LEFT JOIN public.checkpoints c ON c.id=cv.checkpoint_id
+      ${milestones ? 'LEFT JOIN public.milestone_runs mr ON mr.id=j.milestone_run_id AND mr.project_id=p.id' : ''}
       JOIN public.agents a ON a.id=j.assigned_agent_id WHERE NOT p.archived
       ORDER BY (j.status IN ('queued','running')) DESC, COALESCE(j.finished_at,j.created_at) DESC, j.id`);
     await attachJobReviewEvidence(client, jobs.rows);

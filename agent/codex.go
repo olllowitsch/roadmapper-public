@@ -22,6 +22,7 @@ type codexOutput struct {
 	usageLost    bool
 	evidence     *turnEvidence
 	packageTrace *packageTrace
+	watch        *executionWatch
 }
 
 type largeCodexLine struct {
@@ -57,6 +58,17 @@ func (out *codexOutput) finishLine() {
 	}
 	allowSample := len(out.line) <= turnEvidenceLineLimit
 	admittedTerminal := out.validateLifecycle(event)
+	if admittedTerminal {
+		out.watch.modelEvent(event.terminal)
+	} else if event.complete && !event.badType && event.kind == "turn.started" {
+		out.completed = false
+		out.watch.modelEvent(event.kind)
+	}
+	// Use complete model events even beyond the capture limit. Raw chunks
+	// can be fragments of heartbeats, status updates or diagnostics.
+	if event.complete && !event.badType && !out.invalid && !out.pending && event.handledControl() {
+		out.watch.touch()
+	}
 	if out.packageTrace != nil && event.complete && !event.badType && event.kind == "item.completed" &&
 		!out.invalid && !out.pending && out.session != "" {
 		out.packageTrace.observe(out.line)
@@ -191,4 +203,33 @@ func (out *codexOutput) observeUsage(kind string, raw json.RawMessage) {
 	out.usageBytes += len(encoded) + 1
 	out.turns++
 	out.usage = append(out.usage, usageEvent{out.turns, kind, values, 0})
+}
+
+// Allow space for the transport envelope and a loss marker in the 1 MiB
+// journal. A paired receipt and a heavily escaped result can otherwise make
+// the complete job unreadable on restart. Keep the longest usage prefix.
+func (result *jobResult) fitUsageHistory() {
+	if len(result.UsageEvents) == 0 || (result.StrictReview == nil && len(result.PackageCommands) == 0) {
+		return
+	}
+	encode := json.Marshal
+	if len(result.PackageCommands) != 0 {
+		encode = agentJSON
+	}
+	encoded, err := encode(result)
+	if err != nil {
+		return
+	}
+	excess := len(encoded) - (1<<20 - 2048)
+	if excess <= 0 {
+		return
+	}
+	n := len(result.UsageEvents)
+	for n > 0 && excess > 0 {
+		n--
+		entry, _ := json.Marshal(result.UsageEvents[n])
+		excess -= len(entry) + 1
+	}
+	result.UsageEvents[n] = usageEvent{Sequence: result.UsageEvents[n].Sequence, Type: "limit.history", Usage: map[string]int64{}}
+	result.UsageEvents = result.UsageEvents[:n+1]
 }

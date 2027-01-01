@@ -6,6 +6,12 @@
 // it, see deliveryEstimate(). All byte values count UTF-8 or JSON-encoded bytes.
 const KiB = 1024;
 const MiB = 1024 * KiB;
+// jobs.result (011), agent/codex.go and all structured model results.
+export const resultBytes = 128 * KiB;
+export function documentIssue(path: string, value: string, limit = resultBytes) {
+  const size = Buffer.byteLength(value);
+  if (size > limit) return `${path} has ${size} UTF-8 bytes, maximum ${limit} bytes.`;
+}
 
 /** Prompt column limit before migration 061 and for agents without accept_large_prompt. */
 export const legacyPromptBytes = 8 * KiB;

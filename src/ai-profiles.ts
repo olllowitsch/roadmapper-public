@@ -1,10 +1,10 @@
 import { providerStatus, type Approval } from './provider-policy.js';
 import { aiExecutor, provider, requireCapability, route, capabilities } from './executors.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Client } from 'pg';
 import { z } from 'zod';
 import { codexModel as model, codexEffort as effort } from './codex-identity.js';
-import { ProjectError, requireWritableProject, validateId, withLockedProject } from './projects.js';
+import { type Project, ProjectError, requireWritableProject, validateId, withLockedProject } from './projects.js';
 import { canonicalJson } from './assignment-delivery.js';
 import { withDatabase } from './database.js';
 
@@ -36,84 +36,121 @@ export async function hasAI(client: Client) {
   return Boolean((await client.query('SELECT 1 FROM public.schema_migrations WHERE version=31')).rowCount);
 }
 
+const profileChange = z.union([settings.extend({
+  ...target, revision_id: z.uuid().optional(), session_mode: sessionMode.optional(), reset_context: z.boolean().optional(),
+}), escalationSettings]);
+export const profileBatch = z.strictObject({
+  workspace_id: z.uuid(), agent_id: z.uuid(), expected: z.string().length(64),
+  changes: z.array(profileChange).min(1).max(3),
+});
+type Owner = Project & { ai_profiles?: Profiles | null };
+
+function profileBinding(state: Owner) {
+  const { CODE, REVIEW, escalation } = state.ai_profiles ?? {};
+  return createHash('sha256').update(canonicalJson([state.id, CODE ?? null, REVIEW ?? null,
+    escalation ?? null, state.session_modes ?? null])).digest('hex');
+}
+
 export function savePreferences(project: string, input: unknown) {
   validateId(project, 'project');
-  const data = z.union([settings.extend({
-    ...target, revision_id: z.uuid().optional(), session_mode: sessionMode.optional(), reset_context: z.boolean().optional(),
-  }), escalationSettings]).safeParse(input);
+  const data = z.union([profileChange, profileBatch]).safeParse(input);
   if (!data.success) throw new ProjectError(400, 'Invalid AI project defaults.');
+  const change = data.data;
   return withLockedProject(project, async (client, state) => {
     requireWritableProject(state);
     if (!await hasAI(client)) throw new ProjectError(409, 'Project defaults require migration 031.');
-    const { workspace_id, agent_id, ...input } = data.data;
-    const update = (values: Profiles) => client.query(`UPDATE public.projects SET ai_profiles = COALESCE(ai_profiles, '{}') || $2::jsonb
-      WHERE id=$1`, [project, values]);
-    if (input.job_type === 'ESCALATION') {
-      if (!('automatic_code_retries' in state)) throw new ProjectError(409, 'Model escalation requires migration 035.');
-      if (!input.enabled) {
-        const previous = state.ai_profiles?.escalation;
-        if (previous) await update({ escalation: { ...previous, enabled: false } });
-        return { enabled: false };
-      }
-      if (!(await client.query('SELECT 1 FROM public.schema_migrations WHERE version=38')).rowCount)
-        throw new ProjectError(409, 'Model escalation requires migration 038 for start resolution.');
-      const { job_type, ...values } = input;
-      if (values.retry > Number(state.automatic_code_retries)) {
-        throw new ProjectError(400, 'Escalation retry must be within the automatic CODE retry limit.');
-      }
-      const selected = route(state.ai_profiles?.CODE);
-      if (selected.executor !== 'codex' || selected.provider) {
-        const agent = await workspaceCatalog(client, project, workspace_id, true);
-        if (agent_id && agent.agent_id !== agent_id.toLowerCase()) throw new ProjectError(409, 'Workspace agent changed.');
-        await requireCapability(client, agent.agent_id, { ...values, ...selected }, { job_type: 'CODE', confirmation: true });
-      }
-      if (selected.executor === 'codex') await checkModelSelection(client, project, workspace_id, agent_id, values);
-      await update({ escalation: values });
-      return values;
+    if (!('changes' in change)) return saveProfile(client, state, change);
+    if (change.expected !== profileBinding(state))
+      throw new ProjectError(409, 'Project defaults changed. Reload AI defaults before saving.');
+    const { workspace_id, agent_id, changes } = change;
+    if (changes.some(item => item.agent_id || item.workspace_id || 'revision_id' in item) ||
+        new Set(changes.map(item => item.job_type)).size !== changes.length)
+      throw new ProjectError(400, 'Choose each project role only once.');
+    const agent = await workspaceCatalog(client, project, workspace_id, true);
+    if (agent.agent_id !== agent_id.toLowerCase()) throw new ProjectError(409, 'Workspace agent changed.');
+    for (const role of ['CODE', 'REVIEW', 'ESCALATION']) {
+      const item = changes.find(row => row.job_type === role);
+      if (item) await saveProfile(client, state, { ...item, workspace_id, agent_id });
     }
-    const { job_type, session_mode, reset_context, revision_id, ...submitted } = input;
-    const revision = revision_id?.toLowerCase();
-    const previous = (revision ? state.ai_profiles?.checkpoints?.[revision]?.[job_type] : undefined) ?? state.ai_profiles?.[job_type];
-    const values = submitted.executor === undefined && submitted.provider === undefined && previous?.executor
-      ? { ...submitted, ...route(previous) } : submitted;
-    if (revision) {
-      if (session_mode || reset_context || !(await client.query('SELECT 1 FROM public.schema_migrations WHERE version=60')).rowCount ||
-          !(await client.query(
-        `SELECT 1 FROM public.checkpoint_revisions r JOIN public.checkpoint_versions cv ON cv.id=r.checkpoint_version_id
-          JOIN public.project_versions pv ON pv.id=cv.project_version_id
-          WHERE r.id=$1 AND pv.project_id=$2 AND pv.released_at IS NULL`, [revision, project])).rowCount)
-        throw new ProjectError(409, 'Choose an unpublished revision. Session lifetime is a project setting.');
+    const { rows: [updated] } = await client.query<Owner>('SELECT * FROM public.projects WHERE id=$1', [project]);
+    return { binding: profileBinding(updated) };
+  });
+}
+
+async function saveProfile(client: Client, state: Owner, change: z.infer<typeof profileChange>) {
+  const project = state.id;
+  const { workspace_id, agent_id, ...input } = change;
+  const update = (values: Profiles) => client.query(`UPDATE public.projects SET ai_profiles = COALESCE(ai_profiles, '{}') || $2::jsonb
+    WHERE id=$1`, [project, values]);
+  if (input.job_type === 'ESCALATION') {
+    if (!('automatic_code_retries' in state)) throw new ProjectError(409, 'Model escalation requires migration 035.');
+    if (!input.enabled) {
+      const previous = state.ai_profiles?.escalation;
+      if (previous) await update({ escalation: { ...previous, enabled: false } });
+      return { enabled: false };
     }
-    if (values.executor !== undefined || values.provider !== undefined) {
-      if (!values.executor || (values.executor !== 'codex' && !values.provider) ||
-          !(await client.query('SELECT 1 FROM public.schema_migrations WHERE version=60')).rowCount)
-        throw new ProjectError(409, 'Choose an advertised executor and provider on schema 060.');
+    if (!(await client.query('SELECT 1 FROM public.schema_migrations WHERE version=38')).rowCount)
+      throw new ProjectError(409, 'Model escalation requires migration 038 for start resolution.');
+    const { job_type, ...values } = input;
+    if (values.retry > Number(state.automatic_code_retries)) {
+      throw new ProjectError(400, 'Escalation retry must be within the automatic CODE retry limit.');
+    }
+    const selected = route(state.ai_profiles?.CODE);
+    if (selected.executor !== 'codex' || selected.provider) {
       const agent = await workspaceCatalog(client, project, workspace_id, true);
       if (agent_id && agent.agent_id !== agent_id.toLowerCase()) throw new ProjectError(409, 'Workspace agent changed.');
-      const mode = session_mode ?? state.session_modes?.[job_type]?.mode ?? 'job';
-      await requireCapability(client, agent.agent_id, values, { job_type, persistent: mode !== 'job',
-        extended: !['job','checkpoint'].includes(mode) });
-      Object.assign(values, route(values), { version: 2 });
+      await requireCapability(client, agent.agent_id, { ...values, ...selected }, { job_type: 'CODE', confirmation: true });
     }
-    if (route(values).executor === 'codex') await checkModelSelection(client, project, workspace_id, agent_id, values);
-    if (session_mode || reset_context) {
-      if (!state.session_modes) throw new ProjectError(409, 'Session settings require migration 039.');
-      if (session_mode && !['job', 'checkpoint'].includes(session_mode) &&
-          !(await client.query('SELECT 1 FROM public.schema_migrations WHERE version=40')).rowCount)
-        throw new ProjectError(409, 'Extended session lifetimes require migration 040.');
-      const previous = state.session_modes[job_type];
-      const mode = session_mode ?? previous?.mode ?? 'job';
-      if (reset_context || mode !== (previous?.mode ?? 'job')) {
-        await client.query('UPDATE public.projects SET session_modes=session_modes || $2::jsonb WHERE id=$1',
-          [project, { [job_type]: { mode, generation: randomUUID() } }]);
-      }
-    }
-    if (revision) {
-      const checkpoints = state.ai_profiles?.checkpoints ?? {};
-      await update({ checkpoints: { ...checkpoints, [revision]: { ...checkpoints[revision], [job_type]: values } } });
-    } else await update({ [job_type]: values });
+    if (selected.executor === 'codex') await checkModelSelection(client, project, workspace_id, agent_id, values);
+    await update({ escalation: values });
     return values;
-  });
+  }
+  const { job_type, session_mode, reset_context, revision_id, ...submitted } = input;
+  const revision = revision_id?.toLowerCase();
+  const previous = (revision ? state.ai_profiles?.checkpoints?.[revision]?.[job_type] : undefined) ?? state.ai_profiles?.[job_type];
+  const values = submitted.executor === undefined && submitted.provider === undefined && previous?.executor
+    ? { ...submitted, ...route(previous) } : submitted;
+  if (revision) {
+    if (session_mode || reset_context || !(await client.query('SELECT 1 FROM public.schema_migrations WHERE version=60')).rowCount ||
+        !(await client.query(
+      `SELECT 1 FROM public.checkpoint_revisions r JOIN public.checkpoint_versions cv ON cv.id=r.checkpoint_version_id
+        JOIN public.project_versions pv ON pv.id=cv.project_version_id
+        WHERE r.id=$1 AND pv.project_id=$2 AND pv.released_at IS NULL`, [revision, project])).rowCount)
+      throw new ProjectError(409, 'Choose an unpublished revision. Session lifetime is a project setting.');
+  }
+  if (values.executor !== undefined || values.provider !== undefined) {
+    if (!values.executor || (values.executor !== 'codex' && !values.provider) ||
+        !(await client.query('SELECT 1 FROM public.schema_migrations WHERE version=60')).rowCount)
+      throw new ProjectError(409, 'Choose an advertised executor and provider on schema 060.');
+    const agent = await workspaceCatalog(client, project, workspace_id, true);
+    if (agent_id && agent.agent_id !== agent_id.toLowerCase()) throw new ProjectError(409, 'Workspace agent changed.');
+    const mode = session_mode ?? state.session_modes?.[job_type]?.mode ?? 'job';
+    await requireCapability(client, agent.agent_id, values, { job_type, persistent: mode !== 'job',
+      extended: !['job','checkpoint'].includes(mode) });
+    Object.assign(values, route(values), { version: 2 });
+  }
+  if (route(values).executor === 'codex') await checkModelSelection(client, project, workspace_id, agent_id, values);
+  if (session_mode || reset_context) {
+    if (!state.session_modes) throw new ProjectError(409, 'Session settings require migration 039.');
+    if (session_mode && !['job', 'checkpoint'].includes(session_mode) &&
+        !(await client.query('SELECT 1 FROM public.schema_migrations WHERE version=40')).rowCount)
+      throw new ProjectError(409, 'Extended session lifetimes require migration 040.');
+    const previous = state.session_modes[job_type];
+    const mode = session_mode ?? previous?.mode ?? 'job';
+    if (reset_context || mode !== (previous?.mode ?? 'job')) {
+      await client.query('UPDATE public.projects SET session_modes=session_modes || $2::jsonb WHERE id=$1',
+        [project, { [job_type]: { mode, generation: randomUUID() } }]);
+    }
+  }
+  if (revision) {
+    const checkpoints = state.ai_profiles?.checkpoints ?? {};
+    await update({ checkpoints: { ...checkpoints, [revision]: { ...checkpoints[revision], [job_type]: values } } });
+  } else {
+    await update({ [job_type]: values });
+    // A following escalation must validate against the new CODE route.
+    state.ai_profiles = { ...state.ai_profiles, [job_type]: values };
+  }
+  return values;
 }
 
 const catalog = z.array(z.strictObject({ model, efforts: z.array(z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/)).max(32) })).max(256);
@@ -182,7 +219,7 @@ export function getPreferences(project: string, workspace: string) {
     const agent = await workspaceCatalog(client, project, workspace, enabled);
     const { escalation, checkpoints, provider_policy, ...defaults } = state.ai_profiles ?? {};
     const executor_contract = !!(await client.query('SELECT 1 FROM public.schema_migrations WHERE version=60')).rowCount;
-    return { enabled, checkpoints: checkpoints ?? {}, executor_contract,
+    return { enabled, binding: profileBinding(state), checkpoints: checkpoints ?? {}, executor_contract,
       ...(executor_contract && { providers: await providerStatus(client, project, agent.agent_id, provider_policy) }), ...(state.session_modes && { session_modes: {
       CODE: state.session_modes.CODE?.mode ?? 'job', REVIEW: state.session_modes.REVIEW?.mode ?? 'job',
     } }), defaults: { CODE: initial, REVIEW: initial, ...defaults },
@@ -199,7 +236,7 @@ export function profileState(project: string, revision?: string) {
   if (revision !== undefined) validateId(revision, 'revision');
   return withDatabase(2000, async client => {
     const { rows: [row] } = await client.query<{ ai_profiles: Profiles | null; session_modes: Record<string, { mode?: SessionMode }> | null }>(
-      `SELECT ai_profiles, to_jsonb(p)->'session_modes' AS session_modes FROM public.projects p WHERE id=$1`, [project]);
+      `SELECT to_jsonb(p)->'ai_profiles' AS ai_profiles, to_jsonb(p)->'session_modes' AS session_modes FROM public.projects p WHERE id=$1`, [project]);
     if (!row) throw new ProjectError(404, 'Project not found.');
     const profiles = row.ai_profiles ?? {};
     return {

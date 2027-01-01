@@ -43,7 +43,7 @@ func codexPolicy(job assignment) (string, []string, bool) {
 	if job.Profile != nil {
 		profile = *job.Profile
 	}
-	if (job.Type != "CODE" && job.Type != "REVIEW") || !job.validDevelopmentDirectory() {
+	if (job.Type != "CODE" && job.Type != "REVIEW" && job.Type != "VALIDATE") || !job.validDevelopmentDirectory() {
 		return "", nil, false
 	}
 	if (profile == "development" || profile == "development-db") && job.Type == "CODE" && job.Executor == "codex" && job.Test == nil && (job.Resume == "" || job.Session != nil) {
@@ -55,8 +55,11 @@ func codexPolicy(job assignment) (string, []string, bool) {
 	if profile != "restricted" && profile != "isolated-tests" && profile != "development-review" && profile != "administrative-review" {
 		return "", nil, false
 	}
-	if job.ReviewEnvironment {
+	if job.privateExport() {
 		// The actual policy can only be constructed after the private export.
+		if job.Type == "VALIDATE" {
+			return profile, nil, profile == "restricted" && (job.validMilestonePlan() || job.validationOrder() != nil)
+		}
 		return profile, nil, job.Type == "REVIEW" && job.Executor == "codex" && (job.Resume == "" || job.Session != nil)
 	}
 	return profile, permissionArgs(developmentFilesystem(job), false), true
@@ -81,12 +84,26 @@ func permissionArgs(filesystem map[string]string, network bool) []string {
 	}
 }
 
+func offlineScratch(job assignment) bool {
+	return !job.privateExport() && stringValue(job.Profile) != "development" && stringValue(job.Profile) != "development-db"
+}
+
 func developmentJobFilesystem(job assignment, scratch, spool string) map[string]string {
-	if job.ReviewEnvironment {
+	if job.privateExport() {
 		// Codex creates synthetic mount points (.git, .codex, etc.) in
 		// writable roots. Keep CLI mount points in scratch and the
 		// private runner's writable copies outside the CLI roots.
 		return map[string]string{":minimal": "read", filepath.Join(filepath.Dir(scratch), "export"): "read", scratch: "write", "/run/credentials": "none"}
+	}
+	if offlineScratch(job) {
+		paths := helperFilesystem(job)
+		if job.Type != "HELPER" {
+			paths = developmentFilesystem(job)
+		}
+		paths[scratch] = "write"
+		paths["/run/credentials"] = "none"
+		paths[spool] = "none"
+		return paths
 	}
 	paths := developmentFilesystem(job)
 	paths[scratch] = "write"
@@ -107,35 +124,57 @@ func developmentJobFilesystem(job assignment, scratch, spool string) map[string]
 	return paths
 }
 
-func developmentJobPolicy(job assignment, scratch, spool string, database ...*testDBLease) []string {
-	// Use the same CLI home and provider selection as restricted jobs.
-	settings := fmt.Sprintf(`shell_environment_policy.set={HOME=%q,TMPDIR=%q,CODEX_HOME=%q,npm_config_cache=%q`,
-		scratch, scratch, filepath.Join(scratch, "codex"), filepath.Join(scratch, "npm-cache"))
-	if !job.ReviewEnvironment {
+// Keep the interactive shell and supervisor repeats on the same job-local
+// paths. The CLI sandbox subcommand does not construct an interactive shell.
+func developmentShellSettings(job assignment, scratch string, database ...*testDBLease) []string {
+	settings := []string{"HOME=" + scratch, "TMPDIR=" + scratch, "CODEX_HOME=" + filepath.Join(scratch, "codex"),
+		"npm_config_cache=" + filepath.Join(scratch, "npm-cache")}
+	if !job.privateExport() && !offlineScratch(job) {
+		if pkg := job.codePackage(); pkg != nil && pkg.direct(job) {
+			if _, view := job.environmentAccess(); view != "" {
+				settings = append(settings, "ROADMAP_TEST_ENVIRONMENT="+view, "ROADMAP_TEST_SOCKET="+filepath.Join(scratch, "environment.sock"))
+			}
+			path := codexPath
+			if slices.Contains(pkg.TestRuntimes, "go") {
+				path += ":/usr/local/go/bin"
+			}
+			if slices.Contains(pkg.TestRuntimes, "postgresql") {
+				path += ":/usr/lib/postgresql/16/bin"
+			}
+			if path != codexPath {
+				settings = append(settings, "PATH="+path)
+			}
+		}
 		paths, err := installedRunnerPaths()
 		switch {
 		case err != nil && !missing(runnerContractPath):
-			settings += `,ROADMAP_NODE="/nonexistent",ROADMAP_NPM="/nonexistent"`
+			settings = append(settings, "ROADMAP_NODE=/nonexistent", "ROADMAP_NPM=/nonexistent")
 		case paths.node != "":
-			settings += fmt.Sprintf(",ROADMAP_NODE=%q,ROADMAP_NPM=%q", paths.node, paths.npm)
+			settings = append(settings, "ROADMAP_NODE="+paths.node, "ROADMAP_NPM="+paths.npm)
 		}
 		if trustedTestPath(developmentBrowser, true) {
-			settings += fmt.Sprintf(",ROADMAP_PLAYWRIGHT_MODULE=%q,ROADMAP_CHROMIUM_BIN=%q",
-				developmentBrowser+"/playwright-core", developmentBrowser+"/chromium")
+			settings = append(settings, "ROADMAP_PLAYWRIGHT_MODULE="+developmentBrowser+"/playwright-core",
+				"ROADMAP_CHROMIUM_BIN="+developmentBrowser+"/chromium")
 		}
 		if trustedTestPath(reviewCache, true) {
-			settings += fmt.Sprintf(",ROADMAP_NPM_FIXTURE=%q", reviewCache)
+			settings = append(settings, "ROADMAP_NPM_FIXTURE="+reviewCache)
 		}
-		settings += fmt.Sprintf(",PYTHONDONTWRITEBYTECODE=%q,PYTHONPYCACHEPREFIX=%q", "1", filepath.Join(scratch, "python-cache"))
+		settings = append(settings, "PYTHONDONTWRITEBYTECODE=1", "PYTHONPYCACHEPREFIX="+filepath.Join(scratch, "python-cache"))
 	}
-	if len(database) != 0 {
-		for _, setting := range database[0].settings(database[0].directory) {
-			key, value, _ := strings.Cut(setting, "=")
-			settings += fmt.Sprintf(",%s=%q", key, value)
-		}
+	if len(database) != 0 && database[0] != nil {
+		settings = append(settings, database[0].settings(database[0].directory)...)
 	}
-	return append(permissionArgs(developmentJobFilesystem(job, scratch, spool), !job.ReviewEnvironment),
-		"-c", settings+"}")
+	return settings
+}
+
+func developmentJobPolicy(job assignment, scratch, spool string, database ...*testDBLease) []string {
+	settings := developmentShellSettings(job, scratch, database...)
+	for i, setting := range settings {
+		key, value, _ := strings.Cut(setting, "=")
+		settings[i] = fmt.Sprintf("%s=%q", key, value)
+	}
+	return append(permissionArgs(developmentJobFilesystem(job, scratch, spool), !job.privateExport() && !offlineScratch(job)),
+		"-c", "shell_environment_policy.set={"+strings.Join(settings, ",")+"}")
 }
 
 func helperFilesystem(job assignment) map[string]string {
@@ -144,7 +183,7 @@ func helperFilesystem(job assignment) map[string]string {
 
 func developmentFilesystem(job assignment) map[string]string {
 	access := "read"
-	if job.Type == "CODE" {
+	if pkg := job.codePackage(); job.Type == "CODE" && (pkg == nil || !pkg.VerificationOnly) {
 		access = "write"
 	}
 	// Linked worktrees need shared Git metadata to read diffs. The main
@@ -298,7 +337,7 @@ func inspectCodexConfig(binary, directory string, env, policy []string, job assi
 				expected[path] = "deny" // The CLI serializes an explicit denial as deny.
 			}
 		}
-		if !job.ReviewEnvironment {
+		if !job.privateExport() && !offlineScratch(job) {
 			networkEnabled = "true"
 		}
 	}

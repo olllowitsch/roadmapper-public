@@ -43,6 +43,8 @@ export function mountProjectImport(imported: (id: string) => Promise<void>) {
   }
 
   button.addEventListener('click',() => {
+    if (button.closest('[role=tabpanel]')?.querySelector('[data-dirty]') &&
+        !window.confirm('Importing a project will replace the current selection and discard unsaved project changes. Continue?')) return;
     input.value = '';
     clearPreview();
     status.textContent = '';

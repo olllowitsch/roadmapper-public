@@ -1,8 +1,10 @@
-import type { Client } from 'pg';
+import { reviewPrefix } from './code-packages.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { Acceptance } from './acceptance.js';
 import { codeWorktree } from './code-jobs.js';
-import { reviewSnapshot } from './review.js';
+import { originalReviewSnapshot, reviewSnapshot } from './review.js';
+import { definitionHeader, intactAssignment } from './assignment-delivery.js';
+import type { CheckpointPlan } from './checkpoint-plans.js';
 
 type Worktree = NonNullable<Awaited<ReturnType<typeof codeWorktree>>>;
 
@@ -21,32 +23,26 @@ export function reviewAssignment(check: Pick<Acceptance, 'id' | 'attempt'>, proo
 export const reviewBindingUnavailable =
   'REVIEW candidate binding is missing or stale. Check the current candidate and start a fresh REVIEW.';
 
-// The caller holds the project lock. At launch and finish the acceptance row
-// must still be the same ready observation used to prepare the assignment.
-export async function currentReviewBinding(client: Client, job: string) {
-  const { rows: [row] } = await client.query(
-    `SELECT j.project_id, j.checkpoint_revision_id, j.git_operation_id, j.workspace_id, j.assigned_agent_id,
-       j.working_directory, j.definition_snapshot AS snapshot, j.review_binding->'assignment' AS assignment,
-       a.id, a.attempt, a.base_commit, a.candidate_head, a.candidate_tree
-     FROM public.jobs j JOIN public.checkpoint_acceptances a ON a.git_operation_id=j.git_operation_id
-     WHERE j.id=$1 AND a.state='ready'`, [job]);
-  if (!row?.assignment) return false;
-  const proof = await codeWorktree(client, row.project_id, row.checkpoint_revision_id, row.workspace_id, true);
-  if (!proof || proof.id !== row.git_operation_id || proof.worktree !== row.working_directory ||
-      proof.agent_id !== row.assigned_agent_id || proof.base_commit !== row.base_commit) return false;
-  const candidate = candidateIdentity(row.candidate_head, row.candidate_tree, proof.base_commit);
-  return !!candidate && (!row.snapshot?.package_review_candidate || row.snapshot.package_review_candidate === candidate) &&
-    row.snapshot?.review_binding_version === 1 && row.snapshot.review_environment === 1 && row.snapshot.review_base === proof.base_commit &&
-    (row.snapshot.expected_candidate === candidate ||
-      (row.snapshot.review_candidate_deferred === true && !('expected_candidate' in row.snapshot))) &&
-    isDeepStrictEqual(row.snapshot.review_snapshot, reviewSnapshot(proof.revision_id, String(proof.definition_snapshot.acceptance_criteria),
-      proof.definition_snapshot.advisory_visual_review)) &&
-    isDeepStrictEqual(row.assignment, reviewAssignment(row, proof, row.workspace_id, candidate));
+// The frozen first JSON record is common to manual, focused and coherent
+// assignments. It distinguishes the two contracts even if all criteria are
+// shared. The old prompt contained the full plan but assigned prefix tests.
+export function boundPackageSnapshot(full: ReturnType<typeof reviewSnapshot>, plan: CheckpointPlan,
+  count: number, saved: Record<string, unknown>, text: string) {
+  const snapshot = originalReviewSnapshot(full, plan, count, saved.review_snapshot);
+  if (!snapshot || saved.id !== full.revision || saved.review_binding_version !== 1 || saved.review_environment !== 1 ||
+      !Number.isSafeInteger(count) || count < 1 || count > plan.work_packages.length ||
+      !intactAssignment(text, saved.assignment_sha256) || !text.startsWith(definitionHeader)) return;
+  let order;
+  try { order = JSON.parse(text.slice(definitionHeader.length).split('\n', 1)[0]); } catch { return; }
+  const orderedPlan = snapshot.hash === full.hash ? plan : reviewPrefix(plan, count);
+  if (!order || !isDeepStrictEqual(order.development_plan, orderedPlan) ||
+      !['id','review_base','review_environment','review_binding_version','review_snapshot','package_review','review_tests',
+        'plan_release','expected_candidate','package_review_candidate'].every(key => isDeepStrictEqual(order[key], saved[key]))) return;
+  return snapshot;
 }
 
-// Keep completed pre-upgrade evidence readable. New results must match both
-// the pre-execution receipt and a later independent inspection of that candidate.
-// A relocated import retains its original scope as historical evidence.
+// The caller holds the project lock. At launch and finish the acceptance row
+// must still be the same ready observation used to prepare the assignment.
 export const reviewResultBindingSql = `((NOT (j.definition_snapshot ? 'review_binding_version') AND NOT (j.review_binding ? 'assignment')) OR (
   j.definition_snapshot->'review_binding_version' = '1'::jsonb AND
   ((j.review_binding->'assignment') - ARRAY['agent','directory']) = jsonb_build_object(

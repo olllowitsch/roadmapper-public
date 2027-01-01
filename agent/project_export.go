@@ -212,7 +212,7 @@ func captureProjectGit(ctx context.Context, order projectExportOrder, scratch st
 		workAdmin := filepath.Join(admin, "worktrees", filepath.Base(path))
 		before, known := identity(path)
 		if !belongs || entry.Path != path || entry.Locked || !known || expected.Base == "" || containsMount(path) ||
-			!linkedRevision(ctx, gitAssignment{Workspace: order.Directory, Repository: repo, Base: expected.Base}, revision, path) {
+			!linkedWorktree(ctx, codeWorktree{Revision: revision, Workspace: order.Directory, Repository: repo, Base: expected.Base}, path) {
 			return out, nil, errors.New("A linked Git worktree cannot be assigned safely to the project.")
 		}
 		workGit := gitAt(path, workAdmin)

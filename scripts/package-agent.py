@@ -19,12 +19,10 @@ def main():
     parser.add_argument("output_directory", type=Path)
     args = parser.parse_args()
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ansible/roles/roadmapper_install/files"))
-    from release_version import rank
-    try:
-        rank(args.version)
-    except ValueError as error:
-        parser.error(str(error))
+    from release_version import PUBLIC_VERSION
     source = Path(__file__).resolve().parents[1]
+    if args.version != PUBLIC_VERSION or json.loads((source / "package.json").read_text())["version"] != args.version:
+        parser.error("Agent version must match this release.")
     archive = args.output_directory / f"roadmapper-external-agent-{args.version}-linux-amd64.tar.gz"
     sidecar = archive.with_suffix(".gz.sha256")
     if os.path.lexists(archive) or os.path.lexists(sidecar):

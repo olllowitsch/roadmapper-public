@@ -115,7 +115,7 @@ function validateRelations(rows: ReturnType<typeof parseData>, repos: ImportRepo
   for (const row of rows.checkpoint_revisions) {
     if (row.development_plan == null && row.plan_release == null) continue;
     if (typeof row.acceptance_criteria !== 'string') fail('Missing criteria for checkpoint plan.');
-    const plan = validatePlan(row.development_plan, String(row.id), row.acceptance_criteria);
+    const plan = validatePlan(row.development_plan, String(row.id), row.acceptance_criteria, 'stored');
     if (row.plan_release == null) continue;
     const release = row.plan_release as Row;
     if (release.revision_id !== row.id || release.plan_hash !== planHash(plan, String(row.id)) ||

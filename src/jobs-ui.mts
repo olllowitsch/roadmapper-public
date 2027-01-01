@@ -1,6 +1,8 @@
 import { routingText } from './provider-ui.mjs';
 import { ollamaSummary, ollamaMessage, claudeMessage, onCatalogExpiry, staleCatalog } from './health-ui.mjs';
 import { jsonDisplay } from './json-display.mjs';
+import { element, rawResult, validationReport, type BacklogTarget } from './validation-report.mjs';
+import type { ValidationReport } from './milestone-validation.js';
 import { PanelLayout } from '@brosoft/ui/layout';
 import { readPreference, writePreference } from './ui-storage.mjs';
 import { feedback } from './feedback.mjs';
@@ -16,11 +18,14 @@ const lifetime: Record<string, string> = { job: 'New session per job', checkpoin
   milestone: 'Per milestone', product_version: 'Per product version', project: 'Per project' };
 
 type OutputChange = { text: string } | { append: string };
+type JobOwner = { revision: string } | { run: string };
 type JobDetails = Job & {
+  validation_report?: ValidationReport | null;
   executor_error?: { code: string; preflight?: { code: string; phase: string; action: string } } | null;
   review_diagnostic?: string | null;
   dispatch_wait?: string | null;
-  package_receipt?: ReturnType<typeof import('./code-packages.js').packageEvidence> | null;
+  package_receipt?: { detail?: string; commands?: { id: string; exit_code: number; runner: string;
+    start_candidate?: string; end_candidate?: string; candidate?: string; command: string }[] } | null;
   auto_review?: { state: string; detail?: string; job_id?: string };
   workspace_name: string;
   isolated_test_status?: string | null;
@@ -53,7 +58,7 @@ type JobDetails = Job & {
 };
 
 function sameJobState(row: Job, detail: JobDetails) {
-  const lifecycle = ['id', 'execution_id', 'executor', 'provider', 'resolved_provider', 'status', 'started_at', 'finished_at', 'exit_code', 'failure', 'cancel_requested_at', 'session_id'] as const;
+  const lifecycle = ['id', 'waiting_for_input', 'execution_id', 'executor', 'provider', 'resolved_provider', 'status', 'started_at', 'finished_at', 'exit_code', 'failure', 'cancel_requested_at', 'session_id'] as const;
   const left = startResolution(row);
   const right = startResolution(detail);
   const value = (field?: { value?: string; source: string }) => field?.value;
@@ -62,6 +67,7 @@ function sameJobState(row: Job, detail: JobDetails) {
   return lifecycle.every(key => row[key] === detail[key]) &&
     Boolean(row.tokens) === Boolean(detail.token_usage) &&
     row.observed?.status === detail.observed?.status &&
+    row.validation_summary?.historical === detail.validation_summary?.historical &&
     (row.job_type !== 'REVIEW' || visualJobStatus(row).title === visualJobStatus(detail).title) &&
     left?.cli_version === right?.cli_version &&
     resolutionFields.every(key => row[key] === detail[key] &&
@@ -110,26 +116,16 @@ export function deliveryText(d: Delivery | undefined) {
 
 export function mountJobs(panel: HTMLElement, changed: () => void) {
   const fields = panel.querySelector<HTMLFieldSetElement>('#helper-fields')!;
-  const kind = panel.querySelector<HTMLSelectElement>('#job-create-kind')!;
-  const sessionChoice = panel.querySelector<HTMLSelectElement>('#code-session-choice')!;
+  const kind = 'HELPER';
   const workspace = panel.querySelector<HTMLSelectElement>('#helper-workspace')!;
   const executor = panel.querySelector<HTMLSelectElement>('#helper-kind')!;
   const provider = panel.querySelector<HTMLSelectElement>('#job-provider')!;
-  const checkpointSave = panel.querySelector<HTMLButtonElement>('#job-save-checkpoint')!;
   const model = panel.querySelector<HTMLInputElement>('#helper-model-input')!;
   const reasoning = panel.querySelector<HTMLSelectElement>('#helper-reasoning-input')!;
   const cliReasoning = Array.from(reasoning.options, option => ({ value: option.value, label: option.text }));
   const context = panel.querySelector<HTMLSelectElement>('#helper-context-input')!;
   const title = panel.querySelector<HTMLInputElement>('#helper-title')!;
   const prompt = panel.querySelector<HTMLTextAreaElement>('#helper-prompt')!;
-  const correctionForm = panel.querySelector<HTMLElement>('#package-correction')!;
-  const packageChoice = panel.querySelector<HTMLSelectElement>('#package-attempt')!;
-  const packageReview = panel.querySelector<HTMLSelectElement>('#package-review')!;
-  const finding = panel.querySelector<HTMLTextAreaElement>('#package-finding')!;
-  const evidence = panel.querySelector<HTMLTextAreaElement>('#package-evidence')!;
-  const affected = panel.querySelector<HTMLTextAreaElement>('#package-scope')!;
-  const recovery = panel.querySelector<HTMLInputElement>('#package-recovery')!;
-  const clearCorrection = () => { finding.value = evidence.value = affected.value = recovery.value = packageReview.value = ''; };
   const start = panel.querySelector<HTMLButtonElement>('#helper-start')!;
   const cancel = panel.querySelector<HTMLButtonElement>('#helper-cancel')!;
   const cancelError = panel.querySelector<HTMLElement>('#helper-cancel-error')!;
@@ -239,17 +235,14 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
   }
   const codexDetails = panel.querySelectorAll<HTMLElement>('[data-codex-detail]');
   let base = '';
-  let revisionId = '';
   let projectPath = '';
+  let projectName = '';
+  let backlogTarget: BacklogTarget | undefined;
   let scope = 0;
   let active = false;
   let starting = false;
-  let codeWorkspace = '';
-  let checkingCandidate = false;
-  let jobKind = 'HELPER';
   let helperExecutor = 'shell';
   let helperWorkspace = '';
-  let chosenSession = '';
   let listReady = false;
   let requestedJob = '';
   let selected = '';
@@ -266,16 +259,11 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
   let polling = false;
   const enqueued = new Map<string, Job>();
 
-  type Choice = { executor?: string; provider?: string | null; model: string | null; reasoning_effort: string | null; strategy: string };
   type Options = {
-    providers?: { approval: unknown }; enabled: boolean; executor_contract: boolean; checkpoints: Record<string, Record<string, Choice>>;
-    session_modes?: Record<string, string>;
-    defaults: Record<string, Choice>;
+    executor_contract: boolean;
     catalog: { executors: import('./executors.js').Matrix; agent_id: string; name: string; source: string; catalog_at: string | null; stale: boolean;
       models: { model: string; efforts: string[] }[] | null };
   };
-  const strategy = panel.querySelector<HTMLSelectElement>('#job-strategy')!;
-  const save = panel.querySelector<HTMLButtonElement>('#job-save-profile')!;
   const preview = panel.querySelector<HTMLButtonElement>('#job-preview')!;
   const previewText = panel.querySelector<HTMLTextAreaElement>('#job-preview-text')!;
   const previewSize = panel.querySelector<HTMLElement>('#job-preview-size')!;
@@ -294,10 +282,6 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
   let loading = false;
   let requestNumber = 0;
   let previewNumber = 0;
-  const edited = new Set<string>();
-  const selection = () => options?.executor_contract ? { executor: executor.value, provider: provider.value || null } : {};
-  const choice = (): Choice => ({ ...selection(), model: model.value || null, reasoning_effort: reasoning.value || null, strategy: strategy.value });
-
   function clearPreview() {
     ++previewNumber;
     previewHash = undefined;
@@ -307,12 +291,6 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
   dialog.addEventListener('input', clearPreview);
   let cancelExpiry: (() => void) | undefined;
   function showCatalog(selectedEffort = reasoning.value) {
-    if (kind.value === 'CODE' && selectedPackage()) {
-      output('#model-note').textContent = 'This correction uses the approved package profile and a new session.';
-      return;
-    }
-    const switching = options?.providers?.approval && kind.value !== 'HELPER'
-      ? 'Provider policy active. Preview to see the selected route and cost reservation.' : '';
     const data = options?.catalog;
     if (!data) return;
     const cap = data.executors?.find(c => c.executor === executor.value && c.provider === (provider.value || null));
@@ -329,7 +307,7 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
       reasoning.add(new Option(selectedEffort + ' (unsupported)', selectedEffort));
     reasoning.value = selectedEffort;
     if (executor.value !== 'codex') {
-      output('#model-note').textContent = cap ? [switching, data.name, ollamaSummary(cap) ?? claudeMessage(cap.status) ?? cap.executor,
+      output('#model-note').textContent = cap ? [data.name, ollamaSummary(cap) ?? claudeMessage(cap.status) ?? cap.executor,
         efforts?.length && 'Reported efforts ' + efforts.join(', '), cap.features.join(', '), 'Tokens ' + cap.tokens,
         'Quota ' + cap.quota].filter(Boolean).join(' · ') : 'Selected adapter unavailable.';
       return;
@@ -338,20 +316,18 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
     const stale = staleCatalog(data);
     const status = !data.catalog_at ? 'No catalog' : stale ? 'Stale catalog'
       : !data.models?.length ? 'Catalog unavailable' : 'Reported catalog';
-    output('#model-note').textContent = [switching, data.name, data.source, status, data.catalog_at && localTime(data.catalog_at),
+    output('#model-note').textContent = [data.name, data.source, status, data.catalog_at && localTime(data.catalog_at),
       match?.efforts.length ? 'Reported efforts: ' + match.efforts.join(', ') : 'Efforts unknown',
       'Access unverified. Free entry allowed.'].filter(Boolean).join(' · ');
   }
-  for (const [control, key] of [[model, 'model'], [reasoning, 'reasoning_effort'], [strategy, 'strategy']] as const) {
-    control.addEventListener('input', () => { edited.add(key); showCatalog(); });
-  }
+  for (const control of [model, reasoning]) control.addEventListener('input', () => showCatalog());
   output('#model-default').onclick = () => {
     model.value = '';
     model.dispatchEvent(new Event('input', { bubbles: true }));
   };
 
   function providers(value = '') {
-    const available = options?.catalog.executors.filter(c => c.executor === executor.value && c.roles.some(r => r === kind.value)) ?? [];
+    const available = options?.catalog.executors.filter(c => c.executor === executor.value && c.roles.some(r => r === kind)) ?? [];
     const ids = new Set(available.map(c => c.provider ?? ''));
     if (executor.value === 'codex' || value) ids.add(value);
     provider.replaceChildren(...[...ids].map(id => new Option(id || 'CLI default · unknown', id)));
@@ -361,104 +337,57 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
   function loadProfile(refresh = false) {
     if (!dialog.open) return;
     const key = executor.value !== 'shell' && workspace.value
-      ? [scope, kind.value, workspace.value, workspace.selectedOptions[0]?.dataset.agent].join('/') : '';
+      ? [scope, kind, workspace.value, workspace.selectedOptions[0]?.dataset.agent].join('/') : '';
     if (key === profileKey && !refresh) return;
     const number = ++requestNumber;
     if (key !== profileKey) {
-      edited.clear();
       model.value = reasoning.value = '';
-      strategy.value = 'manual';
     }
     cancelExpiry?.();
     profileKey = key;
     clearPreview();
     options = undefined;
     output('#model-options').replaceChildren();
-    output('#profile-actions').hidden = preview.hidden = true;
-    output('#model-note').textContent = key ? 'Loading project defaults and catalog…' : 'Select a workspace for model suggestions.';
+    preview.hidden = true;
+    output('#model-note').textContent = key ? 'Loading model catalog…' : 'Select a workspace for model suggestions.';
     loading = Boolean(key);
     if (loading) start.disabled = true;
     if (!key) return;
     void request<Options>(projectPath + '/ai-profiles/' + workspace.value, { signal: AbortSignal.timeout(5000) }).then(data => {
       if (number !== requestNumber) return;
       options = data;
-      const overrides = data.checkpoints?.[revisionId];
-      if (overrides) Object.assign(data.defaults, overrides);
-      checkpointSave.hidden = !data.executor_contract;
-      const selected = edited.has('executor') || kind.value === 'HELPER' ? executor.value : data.defaults[kind.value]?.executor ?? 'codex';
+      const selected = executor.value;
       const ids = new Set(['codex', selected]);
       if (data.executor_contract) for (const c of data.catalog.executors)
-        if (c.roles.some(r => r === kind.value)) ids.add(c.executor);
+        if (c.roles.some(r => r === kind)) ids.add(c.executor);
       executor.length = 1;
       for (const id of ids) executor.add(new Option(id === 'codex' ? 'Codex' : id === 'claude' ? 'Claude Code' : id === 'ollama' ? 'Ollama via Codex' : id, id));
       executor.value = selected;
-      providers(edited.has('executor') ? provider.value : data.defaults[kind.value]?.provider ?? '');
-      const defaults = data.defaults[kind.value];
-      if (defaults) {
-        if (!edited.has('model')) model.value = defaults.model ?? '';
-        output('#session-mode-setting').hidden = !data.session_modes;
-        output('#session-mode-setting').textContent = 'Session lifetime · ' + lifetime[data.session_modes?.[kind.value] ?? 'job'];
-        if (!edited.has('strategy')) strategy.value = defaults.strategy;
-        output('#profile-actions').hidden = preview.hidden = !data.enabled;
-        save.textContent = 'Save as project ' + kind.value + ' defaults';
-      }
-      showCatalog(edited.has('reasoning_effort') ? reasoning.value : defaults?.reasoning_effort ?? '');
+      providers(provider.value);
+      showCatalog();
       if (dialog.open) cancelExpiry = onCatalogExpiry(data.catalog, () => showCatalog());
     }).catch(() => {
       if (number === requestNumber) output('#model-note').textContent =
-        'Executor and defaults unavailable. Reopen the job dialog to retry.';
+        'Executor and model catalog unavailable. Reopen the job dialog to retry.';
     }).finally(() => {
       if (number === requestNumber) { loading = false; updateForm(); }
     });
   }
 
   function order() {
-    const parent = kind.value === 'CODE' ? codeParent()?.id : undefined;
-    const pkg = kind.value === 'CODE' ? selectedPackage() : undefined;
-    const packaged = Boolean(parent && pkg);
-    const package_correction = pkg && { source_job: pkg.id, finding: finding.value, evidence: evidence.value, scope: affected.value,
-      review_job_id: packageReview.value || undefined, recovery_candidate: recovery.value.trim() || undefined };
-    const defaults = options?.defaults[kind.value];
-    const inherit = (key: string) => defaults && !edited.has(key);
-    return { job_type: kind.value, parent_job_id: parent, package_correction, executor: packaged ? undefined : executor.value, workspace_id: workspace.value,
-      title: title.value, prompt: prompt.value, resume_session_id: !packaged && (parent || kind.value === 'REVIEW' || (options?.session_modes && kind.value === 'CODE')) && sessionChoice.value ? sessionChoice.value : undefined,
+    return { job_type: kind, executor: executor.value, workspace_id: workspace.value,
+      title: title.value, prompt: prompt.value,
       ...(executor.value !== 'shell' ? {
-        provider: packaged ? undefined : selection().provider,
-        expected_defaults: packaged ? undefined : defaults, expected_session_mode: options?.session_modes?.[kind.value],
+        provider: options?.executor_contract ? provider.value || null : undefined,
         agent_id: options?.catalog.agent_id ?? workspace.selectedOptions[0]?.dataset.agent,
-        model: packaged || inherit('model') ? undefined : model.value || null,
-        reasoning_effort: packaged || inherit('reasoning_effort') ? undefined : reasoning.value || null,
-        strategy: packaged ? undefined : !options && kind.value !== 'HELPER' ? 'manual' : !defaults || inherit('strategy') ? undefined : strategy.value,
+        model: model.value || null,
+        reasoning_effort: reasoning.value || null,
         context_ids: Array.from(context.selectedOptions, option => option.value),
       } : {}),
     };
   }
   const jsonRequest = (method: string, data: unknown) =>
     ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
-  save.onclick = () => saveProfile(false);
-  checkpointSave.onclick = () => saveProfile(true);
-  async function saveProfile(checkpoint: boolean) {
-    const number = requestNumber;
-    const values = choice();
-    save.disabled = checkpointSave.disabled = true;
-    startError.textContent = '';
-    try {
-      await request(projectPath + '/ai-profiles', jsonRequest('PUT', { job_type: kind.value, ...values, revision_id: checkpoint ? revisionId : undefined,
-        workspace_id: workspace.value, agent_id: options?.catalog.agent_id }));
-      if (number !== requestNumber || !options) return;
-      if (checkpoint) (options.checkpoints[revisionId] ??= {})[kind.value] = values;
-      // Saving a project profile leaves the revision override in effect. Keep
-      // explicit edits for this job even when project defaults have changed.
-      if (checkpoint || !options.checkpoints[revisionId]?.[kind.value]) {
-        options.defaults[kind.value] = values;
-        if (JSON.stringify(choice()) === JSON.stringify(values)) edited.clear();
-      }
-      clearPreview();
-      feedback(startError, checkpoint ? 'Checkpoint revision defaults saved.' : 'Project defaults saved.');
-    } catch (error) {
-      if (number === requestNumber) feedback(startError, (error as Error).message, true);
-    } finally { save.disabled = checkpointSave.disabled = false; }
-  }
   preview.onclick = async () => {
     clearPreview();
     const number = previewNumber;
@@ -479,8 +408,7 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
   };
 
   function settings() {
-    // Code can supply an executor, workspace and session without a user edit.
-    return JSON.stringify([jobKind, helperExecutor, helperWorkspace, executor.value, provider.value, model.value, reasoning.value, strategy.value,
+    return JSON.stringify([helperExecutor, helperWorkspace, executor.value, provider.value, model.value, reasoning.value,
       Array.from(context.selectedOptions, option => option.value).sort()]);
   }
   let settingsBaseline = settings();
@@ -497,6 +425,7 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
     result.hidden = true;
     result.removeAttribute('data-syncing');
     detail = paintedDetail = undefined;
+    showResult('');
     output('#helper-job-id').textContent = '';
     copyFeedback.textContent = '';
     updateCancelButton();
@@ -562,8 +491,7 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
   function updateCancelButton() {
     const job = paintedDetail;
     cancel.hidden = fields.hidden || result.hasAttribute('data-syncing') || !job ||
-      (job.job_type === 'REVIEW' && !job.git_operation_id) || !isActive(job) || Boolean(job.cancel_requested_at);
-    output('#job-no-actions').hidden = !cancel.hidden;
+      job.job_type !== 'HELPER' || !isActive(job) || Boolean(job.cancel_requested_at);
     cancel.disabled = Boolean(detail && cancelling.has(detail.id));
     cancel.textContent = 'Cancel ' + (detail?.job_type ?? 'HELPER');
   }
@@ -631,7 +559,9 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
       fieldOutput.textContent = localTime(value ?? null);
     }
     output('#helper-exit-label').textContent = job.executor === 'codex' ? 'Codex exit code' : 'Exit code';
-    output('#helper-script-label').textContent = ai ? 'Prompt' : 'Script';
+    const jobContext = [projectName, job.job_type, job.title, job.id].filter(Boolean).join(' · ');
+    output('#helper-script-label').textContent = (ai ? 'Prompt' : 'Script') + ' · ' + jobContext;
+    output('#helper-result').setAttribute('aria-label', 'Job details · ' + jobContext);
     const resolved = startResolution(job);
     const unavailable = ai ? 'Unknown' : 'N/A';
     const observed = job.observed && 'samples' in job.observed ? job.observed : undefined;
@@ -643,7 +573,7 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
     const values: Record<string, string> = {
       'job-id': job.id, executor: job.executor, provider: job.resolved_provider ?? job.provider ?? unavailable, 'workspace-name': job.workspace_name ?? missing,
       profile: privateReview ? job.codex_profile + ' · Private review copy' : job.codex_profile ?? missing,
-      ai: job.ai_profile ? job.ai_profile.strategy + ' v' + job.ai_profile.version + ' · ' +
+      ai: job.ai_profile ? (job.ai_profile.strategy ?? job.job_type) + ' v' + job.ai_profile.version + ' · ' +
         Object.entries(job.ai_profile.source ?? {}).map(([field, source]) => field + ' ' + source).join(', ') +
         (job.ai_profile.routing ? ' · ' + routingText(job.ai_profile.routing) : '') +
         (job.ai_profile.escalation ? ' · Model escalation on CODE retry ' + job.ai_profile.escalation.retry +
@@ -707,8 +637,26 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
       [row.id + ' · Exit ' + row.exit_code + (row.runner === 'agent' ? ' · expected 0 · executed by agent' : ''),
         row.runner === 'agent' ? 'Before ' + (row.start_candidate ?? 'unavailable') + '\nAfter ' + (row.end_candidate ?? 'unavailable') : row.candidate,
         row.command].filter(Boolean).join('\n')) ?? [];
-    showResult(completion, diagnostic + (commands.length ? '\n\nAgent CODE check evidence\n\n' + commands.join('\n\n') : '') +
-      (truncated ? '\nCapture limit reached: ' + truncated : ''));
+    const notice = diagnostic + (commands.length ? '\n\nAgent CODE check evidence\n\n' + commands.join('\n\n') : '') +
+      (truncated ? '\nCapture limit reached: ' + truncated : '');
+    // Revision-bound links to older milestone jobs have no run in the URL.
+    // Other historical VALIDATE workflows do not expose validation_report.
+    if (job.job_type === 'VALIDATE' && job.validation_report !== undefined && job.result) {
+      const report = job.validation_report?.job_id === job.id ? job.validation_report : null;
+      const historical = !!job.validation_summary?.historical;
+      const target = backlogTarget?.run === job.milestone_run_id ? backlogTarget : undefined;
+      // Repeated snapshots for the same immutable attempt preserve open details
+      // and the selected suggestion while the job's live output changes.
+      showResult(job.result, notice, {
+        key: [job.id, !!report, historical, target?.project].join('/'),
+        render() {
+          const section = report ? validationReport(report, 'result', historical, target)
+            : element('section', 'No verified validation report is available for this job.');
+          section.append(rawResult(job.result!, job.id));
+          return section;
+        },
+      });
+    } else showResult(completion, notice);
     setText(output('#helper-script'), job.assignment_text ?? job.prompt);
     if (job.context_snapshot) {
       const snapshot = job.context_snapshot.map(doc =>
@@ -758,14 +706,16 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
     if (data === lastMessage) return;
     lastMessage = data;
     listReady = true;
-    jobs = JSON.parse(data) as Job[];
+    // Revision URLs remain readable for pre-upgrade links. Shared jobs
+    // have a single home in the milestone grid, including those older runs.
+    jobs = (JSON.parse(data) as Job[]).filter(job => !job.milestone_run_id || base.includes('/milestone-runs/'));
     for (const job of jobs) enqueued.delete(job.id);
     showJobs();
   }
 
   function connect() {
     // The sidebar remains visible across application tabs. Only the
-    // selected revision needs a list stream. Output stays Jobs-tab-only.
+    // selected job owner needs a list stream. Output stays Jobs-tab-only.
     if (!base) {
       listStream?.close();
       detailStream?.close();
@@ -840,123 +790,16 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
     }
   }
 
-  const packageAttempts = () => {
-    const current = new Map<number, Job>();
-    const ordered = jobs.filter(job => job.package_execution && job.package_state !== 'stale')
-      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id));
-    for (const job of ordered) {
-      const order = job.package_execution!.order;
-      if (!current.has(order)) current.set(order, job);
-    }
-    return [...current.values()].sort((a, b) => b.package_execution!.order - a.package_execution!.order);
-  };
-  const selectedPackage = () => {
-    const attempts = packageAttempts();
-    return attempts.find(job => job.id === packageChoice.value) ?? attempts[0];
-  };
-  const codeParent = () => {
-    const pkg = selectedPackage();
-    if (pkg) return jobs.find(job => job.id === (pkg.parent_job_id ?? pkg.id));
-    return jobs.find(job => job.job_type === 'CODE' && job.git_operation_id && !job.parent_job_id)
-      ?? Array.from(enqueued.values()).find(job => job.job_type === 'CODE' && !job.parent_job_id);
-  };
-
   function updateForm() {
-    const allowCode = Boolean(codeWorkspace && listReady && !fields.hidden);
-    output('#job-create-type').hidden = !allowCode;
-    kind.value = allowCode ? jobKind : 'HELPER';
-    const code = kind.value === 'CODE';
-    const review = kind.value === 'REVIEW';
-    const development = code || review;
-    const parent = code ? codeParent() : undefined;
-    const pkg = code ? selectedPackage() : undefined;
-    correctionForm.hidden = !pkg;
-    if (pkg) {
-      const attempts = packageAttempts();
-      const reviews = jobs.filter(job => job.job_type === 'REVIEW' && job.status === 'completed');
-      const setOptions = (select: HTMLSelectElement, values: Job[], label: (job: Job) => string, optional = false) => {
-        const signature = values.map(job => job.id).join(',');
-        if (select.dataset.jobs === signature) return;
-        const previous = select.value;
-        select.replaceChildren(...(optional ? [new Option('Use current REVIEW if available', '')] : []),
-          ...values.map(job => new Option(label(job), job.id)));
-        if (values.some(job => job.id === previous)) select.value = previous;
-        select.dataset.jobs = signature;
-      };
-      setOptions(packageChoice, attempts, job => job.package_execution!.id + ' · ' + (job.package_state ?? job.status));
-      setOptions(packageReview, reviews, job => job.title + ' · ' + localTime(job.created_at), true);
-      const suffix = attempts.filter(job => job.package_execution!.order > pkg.package_execution!.order)
-        .map(job => job.package_execution!.id).reverse();
-      const effect = output('#package-suffix');
-      effect.hidden = !suffix.length;
-      effect.textContent = suffix.length ? 'These packages will require fresh verification · ' + suffix.join(', ') : '';
-
-    }
-    workspace.value = development ? codeWorkspace : helperWorkspace;
-    workspace.disabled = development;
-    executor.options[0].disabled = development;
-    executor.disabled = Boolean(pkg) || (development && !options?.executor_contract);
-    provider.disabled = Boolean(pkg);
-    const nextExecutor = development ? (executor.value && executor.value !== 'shell' ? executor.value : 'codex') : helperExecutor;
-    if (executor.value !== nextExecutor) {
-      executor.value = nextExecutor;
+    workspace.value = helperWorkspace;
+    if (executor.value !== helperExecutor) {
+      executor.value = helperExecutor;
       showExecutor();
     }
-    const freshSession = code && ['development', 'development-db'].includes(workspace.selectedOptions[0]?.dataset.codeProfile ?? '');
-    output('#code-session-settings').hidden = !parent || freshSession;
-    if (development && options?.session_modes) {
-      const persistent = options.session_modes[kind.value] !== 'job';
-      output('#code-session-settings').hidden = !persistent;
-      sessionChoice.length = 2;
-      delete sessionChoice.dataset.jobs;
-      sessionChoice.options[0].text = 'Use current role context';
-      sessionChoice.value = persistent && chosenSession === 'new' ? 'new' : '';
-    } else if (parent && !freshSession) {
-      const completed = jobs.filter(job => !job.imported_history && job.job_type === 'CODE' && !['development', 'development-db'].includes(job.codex_profile ?? '') && job.session_id && job.finished_at && !job.failure &&
-        job.git_operation_id === parent.git_operation_id && job.assigned_agent_id === parent.assigned_agent_id);
-      completed.sort((a, b) => b.finished_at!.localeCompare(a.finished_at!) || b.id.localeCompare(a.id));
-      const sessions = new Map<string, Job>();
-      for (const job of completed) {
-        if (!sessions.has(job.session_id!)) sessions.set(job.session_id!, job);
-      }
-      const signature = [...sessions.values()].map(job => job.id).join(',');
-      if (sessionChoice.dataset.jobs !== signature) {
-        sessionChoice.length = 2;
-        for (const [id, job] of sessions) sessionChoice.add(new Option(job.title + ' · ' + localTime(job.finished_at), id));
-        sessionChoice.dataset.jobs = signature;
-      }
-      sessionChoice.value = chosenSession === 'new' || sessions.has(chosenSession) ? chosenSession : '';
-      sessionChoice.options[0].text = sessions.size ? 'Latest eligible session' : 'No eligible session (select New session)';
-    } else {
-      sessionChoice.value = freshSession ? 'new' : '';
-    }
-    model.disabled = reasoning.disabled = Boolean(pkg);
-    (output('#model-default') as HTMLButtonElement).disabled = Boolean(pkg);
-    if (pkg) {
-      output('#code-session-settings').hidden = true;
-      output('#profile-actions').hidden = true;
-      model.value = pkg.model ?? '';
-      reasoning.value = pkg.reasoning_effort ?? '';
-    } else if (options?.enabled && options.defaults[kind.value]) {
-      output('#profile-actions').hidden = false;
-    }
-    output('#job-form-legend').textContent = development ? kind.value : 'HELPER';
-    prompt.placeholder = review ? 'Optional additions to the prepared review instructions' : '';
-    start.textContent = code ? parent ? 'Start CODE child' : 'Start CODE parent' : 'Start ' + kind.value;
     loadProfile();
-    // HELPER has no profile defaults. Its preview shows the stored order and size.
-    if (kind.value === 'HELPER') preview.hidden = !workspace.value;
+    preview.hidden = !workspace.value;
     showPromptSize();
-    if (pkg) showCatalog();
-    start.disabled = loading || starting || !workspace.value || (executor.value !== 'shell' && !options) ||
-      (development && checkingCandidate) || Boolean(parent && !parent.finished_at);
-    if (development && checkingCandidate) start.textContent = 'Checking candidate…';
-    if (code && parent && !parent.finished_at) start.textContent = 'Wait for CODE parent to finish';
-    if (pkg) {
-      const busy = jobs.some(job => (job.job_type === 'CODE' || job.job_type === 'REVIEW') && isActive(job));
-      start.textContent = busy ? 'Wait for active development' : 'Start package correction';
-      start.disabled ||= busy || !pkg.finished_at || [finding, evidence, affected].some(field => !field.value.trim());
-    }
+    start.disabled = loading || starting || !workspace.value || (executor.value !== 'shell' && !options);
   }
 
   function showExecutor() {
@@ -987,20 +830,12 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
     }
   });
 
-  packageChoice.addEventListener('change', () => { clearCorrection(); updateForm(); });
-  correctionForm.addEventListener('input', updateForm);
-  kind.addEventListener('change', () => { context.selectedIndex = -1; jobKind = kind.value; updateForm(); });
-  sessionChoice.addEventListener('change', () => { chosenSession = sessionChoice.value; });
   executor.addEventListener('change', () => {
-    if (kind.value === 'HELPER') helperExecutor = executor.value;
+    helperExecutor = executor.value;
     // A provider change must not submit an inherited model or session from the previous route.
     if (executor.value === 'claude' || provider.value === 'anthropic' || executor.value === 'ollama' || /^(local|remote)-[a-f0-9]{24}$/.test(provider.value)) {
       model.value = reasoning.value = '';
-      edited.add('model');
-      edited.add('reasoning_effort');
-      chosenSession = 'new';
     }
-    edited.add('executor');
     providers();
     if (executor.value === 'ollama')
       model.value = options?.catalog.executors.find(c => c.executor === 'ollama' && c.provider === provider.value)?.ollama?.profile?.model ?? '';
@@ -1009,12 +844,9 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
     showCatalog();
   });
   provider.addEventListener('change', () => {
-    edited.add('executor');
     if (executor.value === 'ollama') {
       model.value = options?.catalog.executors.find(c => c.executor === 'ollama' && c.provider === provider.value)?.ollama?.profile?.model ?? '';
       reasoning.value = '';
-      edited.add('model');
-      edited.add('reasoning_effort');
     }
     showCatalog();
   });
@@ -1023,7 +855,6 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
   start.addEventListener('click', async () => {
     if (!base || start.disabled || fields.hidden) return;
     const submittedSettings = settings();
-    const submittedSession = chosenSession;
     const submittedTitle = title.value;
     const submittedPrompt = prompt.value;
     starting = true;
@@ -1041,14 +872,11 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
         context.selectedIndex = -1;
         settingsBaseline = settings();
       } else settingsBaseline = submittedSettings;
-      if (chosenSession === submittedSession) chosenSession = '';
       if (title.value === submittedTitle) title.value = '';
       if (prompt.value === submittedPrompt) prompt.value = '';
-      clearCorrection();
       dialog.close();
       profileKey = '';
       ++requestNumber;
-      edited.clear();
       clearPreview();
       feedback(message, job.job_type + ' queued.');
     } catch (error) {
@@ -1085,12 +913,18 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
       }
     },
     hasDraft() {
-      return starting || title.value !== '' || prompt.value !== '' || chosenSession !== '' || settings() !== settingsBaseline;
+      return starting || title.value !== '' || prompt.value !== '' || settings() !== settingsBaseline;
     },
-    select(project: Project | undefined, revision: string | undefined, discarded = false) {
-      const path = project && revision ? '/api/projects/' + project.id : '';
-      const endpoint = path ? path + '/revisions/' + revision + '/jobs' : '';
-      create.hidden = fields.hidden = !endpoint || discarded || Boolean(project?.readonly || project?.archived);
+    select(project: Project | undefined, owner: JobOwner | undefined, discarded = false) {
+      projectName = project?.name ?? '';
+      const path = project && owner ? '/api/projects/' + project.id : '';
+      const endpoint = path && owner ? path + ('run' in owner
+        ? '/milestone-runs/' + owner.run : '/revisions/' + owner.revision) + '/jobs' : '';
+      const writable = project && !project.readonly && !project.archived && owner && 'run' in owner
+        ? { project: project.id, run: owner.run } : undefined;
+      if (!!writable !== !!backlogTarget) paintedDetail = undefined;
+      backlogTarget = writable;
+      create.hidden = fields.hidden = !endpoint || !owner || 'run' in owner || discarded || Boolean(project?.readonly || project?.archived);
       if (fields.hidden || endpoint !== base) dialog.close();
       if (gridProject !== project?.id) {
         grid?.reset();
@@ -1102,19 +936,17 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
         grid?.reset();
       }
       if (endpoint === base) {
+        if (!paintedDetail && detail) syncDetails();
         updateCancelButton();
         return;
       }
       listStream?.close();
       listStream = undefined;
       base = endpoint;
-      revisionId = revision ?? '';
       ++requestNumber;
       profileKey = '';
-      edited.clear();
       options = undefined;
       loading = false;
-      strategy.value = 'manual';
       clearPreview();
       projectPath = path;
       ++scope;
@@ -1125,28 +957,20 @@ export function mountJobs(panel: HTMLElement, changed: () => void) {
       feedback(message, '');
       workspaceError.textContent = contextError.textContent = streamError.textContent = '';
       title.value = prompt.value = '';
-      clearCorrection();
       jobs = [];
       snapshot = rendered = undefined;
       lastMessage = '';
       listReady = false;
-      requestedJob = codeWorkspace = helperWorkspace = '';
+      requestedJob = helperWorkspace = '';
       enqueued.clear();
       workspace.replaceChildren();
       context.replaceChildren();
-      jobKind = 'HELPER';
-      chosenSession = '';
       executor.value = helperExecutor = 'shell';
       model.value = reasoning.value = '';
       settingsBaseline = settings();
       updateForm();
       showExecutor();
       connect();
-    },
-    setCodeWorkspace(id = '', checking = false) {
-      checkingCandidate = checking;
-      codeWorkspace = id;
-      updateForm();
     },
     open(id: string) {
       if (snapshot?.rows.some(row => row.id === id)) grid?.open(id);

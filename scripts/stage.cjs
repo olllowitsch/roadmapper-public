@@ -5,12 +5,17 @@ const { basename, dirname, join, resolve } = require('node:path');
 const { version } = require('../package.json');
 const dist = process.env.ROADMAP_INSTALL_DIST ?? join(__dirname, '..', 'dist');
 const { agentArchiveName } = require(join(dist, 'agent-download.js'));
+const { checkReleaseFiles, freshInstallationOnly, releaseSchema } = require(join(dist, 'installation-build.js'));
+const installBuild = process.env.ROADMAP_INSTALL_BUILD === '1';
 
 if (process.argv.length !== 3) {
   console.error('Usage: npm run stage -- <existing release parent directory>');
   process.exit(1);
 }
 
+if (installBuild && !freshInstallationOnly(join(__dirname, '..'))) {
+  throw new Error('Installation packages require the public source export.');
+}
 const release = resolve(process.argv[2], version);
 mkdirSync(release, { mode: 0o700 });
 try {
@@ -26,6 +31,7 @@ try {
     recursive: true,
     filter: path => !/^(?:__pycache__|.*\.pyc|.*\.retry|recovery\.py|recovery\.yml|recovery-local\.sh)$/.test(basename(path)),
   });
+  checkReleaseFiles(release);
   mkdirSync(join(release, 'bin'));
   const source = join(__dirname, '..');
   const go = { cwd: join(source, 'agent'), env: { ...process.env, CGO_ENABLED: '0' } };
@@ -58,14 +64,10 @@ try {
     cwd: release,
     stdio: 'inherit',
   });
-  const installBuild = process.env.ROADMAP_INSTALL_BUILD === '1';
   let identity;
   if (installBuild) {
     cpSync(process.execPath, join(release, 'bin', 'node'), { dereference: true });
     cpSync(process.env.ROADMAP_NODE_LICENSE, join(release, 'docs', 'NODE-LICENSE.txt'), { dereference: true });
-    if (process.env.ROADMAP_PACKAGE_KIND === 'update') {
-      writeFileSync(join(release, 'update-release.json'), '{"format":"roadmapper-m50.30"}\n', { flag: 'wx' });
-    }
     const hash = createHash('sha256');
     const hashFiles = (directory, prefix = '') => {
       for (const entry of readdirSync(directory, { withFileTypes: true }).sort((a, b) =>
@@ -82,7 +84,7 @@ try {
   // Keep the build identity in the staged tree so it travels with the verified archive.
   writeFileSync(join(release, 'release-build.json'), JSON.stringify({
     version,
-    ...(version === '3.0.0' && { schema: 61 }),
+    schema: releaseSchema,
     buildId: identity ?? randomBytes(8).toString('hex'),
     ...(!installBuild && { builtAt: new Date().toISOString() }),
   }, null, 2) + '\n', { flag: 'wx' });

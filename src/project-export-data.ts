@@ -11,7 +11,7 @@ const workspaceScope = 'x.workspace_id IN (SELECT id FROM workspaces WHERE proje
 const tables = [
   ['projects', 'x.id=$1', "(to_jsonb(x) #- '{ai_profiles,provider_policy}') - ARRAY['quota_source','quota_pause','quota_acknowledged_stop','review_policy']"],
   ['project_contexts', projectScope],
-  ['milestones', projectScope, "to_jsonb(x) - 'review_policy'"],
+  ['milestones', projectScope, "to_jsonb(x) - ARRAY['review_policy','workflow']"],
   ['checkpoints', milestoneScope, "to_jsonb(x) - 'checkpoint_review'"],
   ['project_versions', projectScope],
   ['checkpoint_versions', versionScope],
@@ -20,7 +20,7 @@ const tables = [
        THEN ARRAY['advisory_visual_review'] ELSE ARRAY[]::text[] END
        - CASE WHEN to_jsonb(x)->>'development_plan' IS NULL THEN ARRAY['development_plan'] ELSE ARRAY[]::text[] END
        - CASE WHEN to_jsonb(x)->>'plan_release' IS NULL THEN ARRAY['plan_release'] ELSE ARRAY[]::text[] END`],
-  ['workspaces', projectScope],
+  ['workspaces', projectScope, "to_jsonb(x) - 'correct_retries'"],
   ['backlog_revisions', projectScope],
   ['git_operations', projectScope],
   ['checkpoint_acceptances', gitScope],
@@ -121,12 +121,14 @@ export function planExportRepositories(rows: Record<string, Row[]>): ExportRepos
   return [...sources.values()];
 }
 
+export const supportsProjectExport = (version: number) => [48, 49, 50, 51, 52, 53, 54, 55, 56].includes(version);
+
 export async function exportSnapshot(project: string) {
   return withDatabase(15_000, async client => {
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
     await client.query("SET LOCAL bytea_output = 'hex'; SET LOCAL TIME ZONE 'UTC'");
     const { rows: [{ version }] } = await client.query<{ version: number }>('SELECT max(version) AS version FROM public.schema_migrations');
-    if (![48, 49, 50, 51, 52, 53, 54, 55, 56].includes(version)) throw new ProjectError(409, 'Project export v1 requires Roadmapper schema 048 through 056.');
+    if (!supportsProjectExport(version)) throw new ProjectError(409, 'Project export v1 requires Roadmapper schema 048 through 056.');
     if (version >= 52 && (await client.query(`SELECT 1 FROM public.development_runs
         WHERE project_id=$1 AND batch_state IS NOT NULL LIMIT 1`, [project])).rowCount) {
       throw new ProjectError(409, 'Project export v1 cannot preserve private batch refs and audit history.');

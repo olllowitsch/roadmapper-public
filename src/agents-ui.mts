@@ -1,5 +1,5 @@
 import { editProviders } from './provider-ui.mjs';
-import { ollamaSummary, claudeMessage, codexSummary, hostMeasurements, renderExecutionReadiness, onCatalogExpiry, staleCatalog } from './health-ui.mjs';
+import { ollamaSummary, claudeMessage, codexSummary, hostMeasurements, hostGrid, type HostRow, onCatalogExpiry, staleCatalog } from './health-ui.mjs';
 import type { getSystemHealth } from './health.js';
 import { feedback } from './feedback.mjs';
 import type { Agent } from './agents.js';
@@ -37,7 +37,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export function mountAgents(tab: HTMLButtonElement): void {
-  const table = control<HTMLTableElement>('agents-table');
+  const showAgents = hostGrid(control('agents-table'), [
+    ['name','Name',165], ['host','Host',185], ['version','Version',120], ['connection','Connection',150],
+    ['readiness','Execution readiness',210], ['actions','Actions',208], ['heartbeat','Heartbeat',245],
+    ['health','Host health',200], ['login','Executors and Codex login',315],
+  ]);
   const message = control('agents-message');
   const create = control<HTMLButtonElement>('agent-new');
   const form = control<HTMLFormElement>('agent-form');
@@ -72,9 +76,11 @@ export function mountAgents(tab: HTMLButtonElement): void {
     feedback(notice, '');
     create.hidden = true;
     form.hidden = false;
+    form.dataset.dirty = 'true';
     name.focus();
   });
-  control('agent-cancel').addEventListener('click', () => {
+  form.addEventListener('discard', () => {
+    delete form.dataset.dirty;
     form.reset();
     form.hidden = true;
     create.hidden = false;
@@ -85,12 +91,14 @@ export function mountAgents(tab: HTMLButtonElement): void {
     event.preventDefault();
     if (fields.disabled || form.hidden) return;
     fields.disabled = true;
+    form.dataset.saving = 'true';
     try {
       const created = await request<Issued>('/api/agents', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: name.value, hostname: hostname.value }),
       });
+      delete form.dataset.dirty;
       form.reset();
       form.hidden = true;
       create.hidden = false;
@@ -103,6 +111,7 @@ export function mountAgents(tab: HTMLButtonElement): void {
       feedback(notice, (error as Error).message, true);
     } finally {
       fields.disabled = false;
+      delete form.dataset.saving;
     }
   });
 
@@ -113,6 +122,7 @@ export function mountAgents(tab: HTMLButtonElement): void {
       ? 'Rotate token? The old token stops working immediately. Pulls and reports require the new token on the host.'
       : 'Disable agent? All pulls, reports and new assignments will be blocked. Recovery requires local provisioning.';
     if (!window.confirm(`${agent.name} (${agent.hostname})\n${warning}\nRunning work may continue on the host. Jobs stay assigned until reconciled.`)) return;
+    form.dataset.saving = 'true';
     changing = fields.disabled = true;
     try {
       const issued = await request<Issued | undefined>(`/api/agents/${agent.id}/${action}`, {
@@ -124,6 +134,7 @@ export function mountAgents(tab: HTMLButtonElement): void {
     } catch (error) {
       feedback(notice, (error as Error).message, true);
     } finally {
+      delete form.dataset.saving;
       changing = fields.disabled = false;
       void refresh();
     }
@@ -138,58 +149,50 @@ export function mountAgents(tab: HTMLButtonElement): void {
       const hosts: (Health['hosts'][number] | Agent)[] = await request<Health>('/api/health')
         .then(health => health.hosts).catch(() => request<Agent[]>('/api/agents'));
       if (revision !== generation) return;
-      const time = (date: Date) => new Date(date).toLocaleString();
-      const rows = hosts.map(agent => {
-        const row = document.createElement('tr');
-        for (const value of [
-          agent.name, agent.hostname, agent.agent_version || '—',
-          agent.online ? 'Online' : agent.enabled ? 'Offline' : 'Offline (disabled)',
-        ]) row.insertCell().textContent = value;
-        row.cells[0].title = agent.id;
-        const heartbeat = row.insertCell();
-        const health = row.insertCell();
-        const codex = row.insertCell();
-        if ('heartbeat_fresh' in agent) {
-          heartbeat.textContent = agent.last_seen_at
-            ? `${agent.heartbeat_fresh ? 'Fresh' : 'Stale'} · ${time(agent.last_seen_at)}` : 'No heartbeat';
-          heartbeat.title = 'Online requires an enabled agent and a heartbeat less than 30 seconds old.';
+      const time = (date: Date | string) => new Date(date).toLocaleString();
+      const rows = hosts.map((agent): HostRow => {
+        const details: string[] = [];
+        const observed = 'heartbeat_fresh' in agent ? agent : undefined;
+        const probe = observed?.codex_readiness ?? null;
+        const heartbeat = agent.last_seen_at ? (observed ? observed.heartbeat_fresh ? 'Fresh · ' : 'Stale · ' : '') +
+          time(agent.last_seen_at) : 'No heartbeat';
+        if (observed) {
           const reason = !agent.enabled ? 'disabled' : !agent.last_seen_at ? 'no heartbeat'
-            : !agent.heartbeat_fresh ? 'stale heartbeat' : !agent.observed_at ? 'no measurement'
-            : !agent.current ? 'stale or mismatched measurement' : agent.status === 'Unknown' ? 'incomplete metrics' : '';
-          health.textContent = [agent.status, reason, agent.observed_at && time(agent.observed_at)].filter(Boolean).join(' · ');
-          const [cpu, memory, disks] = hostMeasurements(agent);
-          health.title = agent.current ? `CPU ${cpu} · RAM ${memory} · ${disks}` : reason;
-          const probe = agent.codex_readiness;
-          codex.textContent = codexSummary(probe) + (probe ? ' · checked ' + time(probe.checked_at) : '');
-          codex.title = probe?.run ? 'Last execution: ' + time(probe.run.finished_at) : 'No recent execution evidence';
-        } else {
-          heartbeat.textContent = agent.last_seen_at ? new Date(agent.last_seen_at).toLocaleString() : 'No heartbeat';
-          health.textContent = codex.textContent = 'Observations unavailable';
+            : !observed.heartbeat_fresh ? 'stale heartbeat' : !observed.observed_at ? 'no measurement'
+            : !observed.current ? 'stale or mismatched measurement' : observed.status === 'Unknown' ? 'incomplete metrics' : '';
+          details.push([observed.status, reason, observed.observed_at && time(observed.observed_at)].filter(Boolean).join(' · '));
+          if (observed.current) details.push(hostMeasurements(observed).join(' · '));
+          details.push(codexSummary(probe) + (probe ? ' · checked ' + time(probe.checked_at) : ''),
+            probe?.run ? 'Last execution: ' + time(probe.run.finished_at) : 'No recent execution evidence');
         }
-        if (agent.executors?.length) {
-          const offered = agent.executors.map(c => [c.executor, c.provider ?? 'Unknown provider', ollamaSummary(c) ?? claudeMessage(c.status) ?? c.roles.join('/'),
-            'tokens ' + c.tokens, 'quota ' + c.quota].join(' · '));
-          codex.append(document.createElement('br'), offered.join(' | '));
-          codex.title += '\n' + agent.executors.map(c => [c.executor, c.features.join(', '), c.quota_reading?.queried_at,
-            c.quota_reading?.windows.map(w => w.minutes + ' min · ' + w.used_percent + '% used').join(', ')].filter(Boolean).join(' · ')).join('\n');
-        }
-        renderExecutionReadiness(row.insertCell(), 'execution_readiness' in agent ? agent.execution_readiness : undefined);
-        const actions = row.insertCell();
-        if (agent.enabled) for (const action of ['rotate', 'disable'] as const) {
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.textContent = action === 'rotate' ? 'Rotate token' : 'Disable';
-          button.addEventListener('click', () => void change(agent, action));
-          actions.append(button);
-        }
-        return row;
+        for (const c of agent.executors ?? []) details.push([c.executor, c.provider ?? 'Unknown provider',
+          ollamaSummary(c) ?? claudeMessage(c.status) ?? c.roles.join('/'), 'tokens ' + c.tokens, 'quota ' + c.quota,
+          c.features.join(', '), c.quota_reading?.queried_at,
+          c.quota_reading?.windows.map(w => w.minutes + ' min · ' + w.used_percent + '% used').join(', ')].filter(Boolean).join(' · '));
+        return {
+          id: agent.id, details, readiness: observed?.execution_readiness,
+          values: { name: agent.name, host: agent.hostname, version: agent.agent_version || '—',
+            connection: agent.online ? 'Online' : agent.enabled ? 'Offline' : 'Offline (disabled)',
+            heartbeat, health: observed?.status ?? 'Observations unavailable',
+            login: [...(agent.executors ?? []).map(c => c.executor), observed ? codexSummary(probe) : 'Observations unavailable'].join(' · ') },
+          actions() {
+            const actions = document.createElement('span');
+            if (agent.enabled) for (const action of ['rotate', 'disable'] as const) {
+              const button = document.createElement('button');
+              button.type = 'button';
+              button.textContent = action === 'rotate' ? 'Rotate token' : 'Disable';
+              button.onclick = () => void change(agent, action);
+              actions.append(button);
+            }
+            return actions;
+          },
+        };
       });
-      table.tBodies[0].replaceChildren(...rows);
-      table.hidden = !rows.length;
+      showAgents(rows);
       feedback(message, rows.length ? '' : 'No provisioned agents.');
     } catch (error) {
       if (revision !== generation) return;
-      table.hidden = true;
+      showAgents([]);
       feedback(message, (error as Error).message, true);
     }
   }
@@ -211,20 +214,18 @@ export function mountWorkspaces(): (project?: Project) => void {
   const repository = control<HTMLInputElement>('workspace-repository');
   const branch = control<HTMLInputElement>('workspace-branch');
   const codeProfile = control<HTMLSelectElement>('workspace-code-profile');
-  const reviewProfile = control<HTMLSelectElement>('workspace-review-profile');
   const administrativeStatus = control('workspace-administrative-status');
   const showAdministrativeStatus = () => {
-    administrativeStatus.hidden = codeProfile.value !== 'development-db' && reviewProfile.value !== 'administrative-review';
+    administrativeStatus.hidden = codeProfile.value !== 'development-db';
     const host = agents.find(item => item.id === agent.value);
     administrativeStatus.textContent = host?.online && host.administrative_test_capability
       ? 'The agent advertises the test database broker. Workspace and PostgreSQL readiness are verified at job start.'
       : 'The selected agent has no current administrative test capability.';
   };
   codeProfile.addEventListener('change', showAdministrativeStatus);
-  reviewProfile.addEventListener('change', showAdministrativeStatus);
   for (const assignment of [agent, directory, repository, branch]) {
     assignment.addEventListener('change', () => {
-      codeProfile.value = reviewProfile.value = 'restricted';
+      codeProfile.value = 'restricted';
       showAdministrativeStatus();
     });
   }
@@ -238,42 +239,34 @@ export function mountWorkspaces(): (project?: Project) => void {
   let generation = 0;
   let agents: Agent[] = [];
   let workspaces: Workspace[] = [];
+  const defaultsMessage = control('defaults-message');
   const openDefaults = control<HTMLButtonElement>('project-ai-open');
   const defaultsForm = control<HTMLFormElement>('project-ai-form');
-  const role = control<HTMLSelectElement>('project-ai-type');
-  const adapter = control<HTMLSelectElement>('project-ai-route');
-  const model = control<HTMLSelectElement>('project-ai-model');
-  const effort = control<HTMLSelectElement>('project-ai-effort');
-  const strategy = control<HTMLSelectElement>('project-ai-strategy');
-  const sessionSettings = control('project-session-settings');
-  const sessionMode = control<HTMLSelectElement>('project-session-mode');
-  const resetContext = control<HTMLInputElement>('project-session-reset');
-  const escalationSettings = control('project-escalation-settings');
-  const escalationEnabled = control<HTMLInputElement>('project-escalation-enabled');
-  const escalationRetry = control<HTMLInputElement>('project-escalation-retry');
-  const escalationModel = control<HTMLSelectElement>('project-escalation-model');
-  const escalationEffort = control<HTMLSelectElement>('project-escalation-effort');
-  const saveEscalation = control<HTMLButtonElement>('project-escalation-save');
-  // M10.60: save feedback stays next to the triggering button and the form keeps its selection.
+  const aiPanel = control('ai-panel');
+  const saveDefaults = defaultsForm.querySelector<HTMLButtonElement>('button[type=submit]')!;
+  const profileFields = defaultsForm.querySelector('fieldset')!;
   const saveState = control('project-ai-save-state');
-  const escalationState = control('project-escalation-state');
-  let applySaved: ((input: { job_type: string; enabled?: boolean; session_mode?: string }, saved: unknown) => void) | undefined;
-  const cliEfforts = Array.from(effort.options, option => option.value).filter(Boolean);
-  let profileAgent: string | undefined;
+  const policyPanel = control('provider-policy');
+  const cliEfforts = Array.from(control<HTMLSelectElement>('project-ai-effort').options, option => option.value).filter(Boolean);
   let defaultsRequest = 0;
-
+  let catalogEvents = new AbortController();
   let cancelExpiry: (() => void) | undefined;
+  let savingDefaults = false;
 
   function closeDefaults() {
     ++defaultsRequest;
+    catalogEvents.abort();
+    catalogEvents = new AbortController();
     cancelExpiry?.();
     cancelExpiry = undefined;
     defaultsForm.hidden = true;
-    profileAgent = undefined;
-    applySaved = undefined;
+    saveDefaults.hidden = true;
+    policyPanel.hidden = true;
+    defaultsForm.onsubmit = null;
+    savingDefaults = profileFields.disabled = false;
+    delete defaultsForm.dataset.dirty;
+    delete defaultsForm.dataset.saving;
     feedback(saveState, '');
-    feedback(escalationState, '');
-    model.onchange = role.onchange = escalationModel.onchange = escalationEnabled.onchange = null;
   }
 
   agent.addEventListener('change', () => {
@@ -282,73 +275,99 @@ export function mountWorkspaces(): (project?: Project) => void {
   });
 
   async function loadDefaults() {
-    if (!project || !select.value || busy) return;
+    if (!project || busy || savingDefaults) return;
+    const readOnly = project.archived || project.readonly || !select.value ||
+      !agents.some(item => item.id === agent.value && item.enabled);
+    if (!readOnly && (openDefaults.disabled || openDefaults.hidden)) return;
     closeDefaults();
     const number = defaultsRequest;
-    feedback(message, '');
+    const path = '/api/projects/' + project.id;
+    const workspace = select.value;
+    feedback(defaultsMessage, 'Loading AI defaults…');
     try {
+      if (readOnly) {
+        const saved = await request<Awaited<ReturnType<typeof import('./ai-profiles.js').profileState>>>(
+          path + '/ai-profiles', { signal: AbortSignal.timeout(5000) });
+        if (number !== defaultsRequest) return;
+        for (const role of ['CODE','REVIEW'] as const) {
+          const prefix = role === 'CODE' ? 'project' : 'review';
+          const values = saved.defaults[role];
+          const showValue = (field: string, value: string) =>
+            control<HTMLSelectElement>(prefix + '-' + field).replaceChildren(new Option(value || 'CLI default', value));
+          showValue('ai-route', [values.executor ?? 'codex',values.provider].filter(Boolean).join('/'));
+          showValue('ai-model', values.model ?? '');
+          showValue('ai-effort', values.reasoning_effort ?? '');
+          control(prefix + '-ai-source').textContent = '';
+        }
+        profileFields.disabled = true;
+        defaultsForm.hidden = false;
+        feedback(defaultsMessage, 'Saved project defaults · read-only');
+        return;
+      }
       const result = await request<Awaited<ReturnType<typeof import('./ai-profiles.js').getPreferences>>>(
-        '/api/projects/' + project.id + '/ai-profiles/' + select.value, { signal: AbortSignal.timeout(5000) });
+        path + '/ai-profiles/' + workspace, { signal: AbortSignal.timeout(5000) });
       if (number !== defaultsRequest) return;
       if (!result.enabled) throw new Error('Project defaults require migration 031.');
       const catalog = result.catalog;
-      profileAgent = catalog.agent_id;
-      const models = new Map<string, Set<string>>();
-      function setModels() {
-        models.clear();
-        const current = catalog.executors.find(c => c.executor + '/' + (c.provider ?? '') === adapter.value);
-        const entries = current?.models ?? (!current || current.executor === 'codex' ? catalog.models : []);
-        for (const item of entries ?? []) {
-          const reported = models.get(item.model) ?? new Set<string>();
-          item.efforts.forEach(value => reported.add(value));
-          models.set(item.model, reported);
+      if (catalog.agent_id !== agent.value) throw new Error('Workspace agent changed. Reload workspaces.');
+      feedback(defaultsMessage, 'Project defaults for all workspaces · Catalog from ' + name.value + ' · ' + catalog.name);
+      function editor(type: 'CODE' | 'REVIEW') {
+        const prefix = type === 'CODE' ? 'project' : 'review';
+        const adapter = control<HTMLSelectElement>(prefix + '-ai-route');
+        const model = control<HTMLSelectElement>(prefix + '-ai-model');
+        const effort = control<HTMLSelectElement>(prefix + '-ai-effort');
+        const note = control(prefix + '-ai-source');
+        const models = new Map<string, Set<string>>();
+        function setModels() {
+          models.clear();
+          const current = catalog.executors.find(c => c.executor + '/' + (c.provider ?? '') === adapter.value);
+          const entries = current?.models ?? (!current || current.executor === 'codex' ? catalog.models : []);
+          for (const item of entries ?? []) {
+            const reported = models.get(item.model) ?? new Set<string>();
+            item.efforts.forEach(value => reported.add(value));
+            models.set(item.model, reported);
+          }
         }
-      }
-      setModels();
-      const renderModels = (select: HTMLSelectElement, value: string, regular: boolean) => {
-        const options = [new Option(regular ? 'CLI default' : 'Select a model', '')];
-        for (const id of models.keys()) {
-          options.push(new Option(id + (id === value && staleCatalog(catalog) ? ' (unconfirmed)' : ''), id));
-        }
-        if (value && !models.has(value)) options.push(new Option(value + ' (unconfirmed)', value));
-        select.replaceChildren(...options);
-        select.value = value;
-      };
-      const renderEfforts = (select: HTMLSelectElement, selectedModel: string, value: string, regular: boolean) => {
-        const reported = models.get(selectedModel);
-        const local = regular && adapter.value.startsWith('ollama/');
-        const supported = selectedModel || local ? cliEfforts.filter(item => reported?.has(item)) : regular ? cliEfforts : [];
-        const options = [new Option(local ? 'Local default' : regular ? 'CLI default' : 'Select a reasoning effort', '')];
-        for (const item of supported) {
-          options.push(new Option((local && item === 'none' ? 'Off' : item) + (selectedModel && item === value && staleCatalog(catalog) ? ' (unconfirmed)' : ''), item));
-        }
-        if (value && !supported.includes(value)) options.push(new Option(value + ' (unconfirmed)', value));
-        select.replaceChildren(...options);
-        select.value = value;
-      };
-      const source = () => {
-        const reported = models.get(model.value);
-        const current = catalog.executors.find(c => c.executor + '/' + (c.provider ?? '') === adapter.value);
-        if (current && current.executor !== 'codex') {
-          control('project-ai-source').textContent = [catalog.name, ollamaSummary(current) ?? claudeMessage(current.status) ?? current.executor, current.features.join(', '),
-            'Reported efforts ' + ([...(reported ?? [])].join(', ') || 'unknown')].join(' · ');
-          return;
-        }
-        control('project-ai-source').textContent = [catalog.name, catalog.source,
-          catalog.catalog_at && new Date(catalog.catalog_at).toLocaleString(), staleCatalog(catalog) && 'Stale catalog',
-          catalog.models === null ? 'No catalog' : !models.size && 'No reported models', 'Access unverified',
-          reported?.size && 'Reported efforts: ' + [...reported].join(', ')].filter(Boolean).join(' · ');
-      };
-      model.onchange = () => {
-        renderModels(model, model.value, true);
-        const value = !model.value || models.get(model.value)?.has(effort.value) ? effort.value : '';
-        renderEfforts(effort, model.value, value, true);
-        source();
-      };
-      role.onchange = () => {
-        const type = role.value === 'CODE' ? 'CODE' : 'REVIEW';
-        // A role-labelled error stays visible. Unsaved changes of the other role are not kept.
-        if (!saveState.classList.contains('dialog-error')) feedback(saveState, '');
+        const renderModels = (select: HTMLSelectElement, value: string, regular: boolean) => {
+          const options = [new Option(regular ? 'CLI default' : 'Select a model', '')];
+          for (const id of models.keys()) {
+            options.push(new Option(id + (id === value && staleCatalog(catalog) ? ' (unconfirmed)' : ''), id));
+          }
+          if (value && !models.has(value)) options.push(new Option(value + ' (unconfirmed)', value));
+          select.replaceChildren(...options);
+          select.value = value;
+        };
+        const renderEfforts = (select: HTMLSelectElement, selectedModel: string, value: string, regular: boolean) => {
+          const reported = models.get(selectedModel);
+          const local = regular && adapter.value.startsWith('ollama/');
+          const supported = selectedModel || local ? cliEfforts.filter(item => reported?.has(item)) : regular ? cliEfforts : [];
+          const options = [new Option(local ? 'Local default' : regular ? 'CLI default' : 'Select a reasoning effort', '')];
+          for (const item of supported) {
+            options.push(new Option((local && item === 'none' ? 'Off' : item) + (selectedModel && item === value && staleCatalog(catalog) ? ' (unconfirmed)' : ''), item));
+          }
+          if (value && !supported.includes(value)) options.push(new Option(value + ' (unconfirmed)', value));
+          select.replaceChildren(...options);
+          select.value = value;
+        };
+        const source = () => {
+          const reported = models.get(model.value);
+          const current = catalog.executors.find(c => c.executor + '/' + (c.provider ?? '') === adapter.value);
+          if (current && current.executor !== 'codex') {
+            note.textContent = type + ' · ' + [catalog.name, ollamaSummary(current) ?? claudeMessage(current.status) ?? current.executor, current.features.join(', '),
+              'Reported efforts ' + ([...(reported ?? [])].join(', ') || 'unknown')].join(' · ');
+            return;
+          }
+          note.textContent = type + ' · ' + [catalog.name, catalog.source,
+            catalog.catalog_at && new Date(catalog.catalog_at).toLocaleString(), staleCatalog(catalog) && 'Stale catalog',
+            catalog.models === null ? 'No catalog' : !models.size && 'No reported models', 'Access unverified',
+            reported?.size && 'Reported efforts: ' + [...reported].join(', ')].filter(Boolean).join(' · ');
+        };
+        model.onchange = () => {
+          renderModels(model, model.value, true);
+          const value = !model.value || models.get(model.value)?.has(effort.value) ? effort.value : '';
+          renderEfforts(effort, model.value, value, true);
+          source();
+        };
         const values = result.defaults[type];
         const selected = (values.executor ?? 'codex') + '/' + (values.provider ?? '');
         const routes = new Set([selected, ...catalog.executors.filter(c => c.roles.includes(type)).map(c => c.executor + '/' + (c.provider ?? ''))]);
@@ -363,118 +382,106 @@ export function mountWorkspaces(): (project?: Project) => void {
           renderEfforts(effort, model.value, '', true);
           source();
         };
-        sessionSettings.hidden = !result.session_modes;
-        sessionMode.value = result.session_modes?.[type] ?? 'job';
-        resetContext.checked = false;
         renderModels(model, values.model ?? '', true);
         renderEfforts(effort, model.value, values.reasoning_effort ?? '', true);
-        strategy.value = values.strategy;
         source();
-      };
-      const rule = result.escalation;
-      escalationSettings.hidden = result.retry_limit === null;
-      escalationEnabled.checked = rule?.enabled ?? false;
-      escalationRetry.max = String(result.retry_limit ?? 0);
-      escalationRetry.value = String(rule?.retry ?? 3);
-      control('project-escalation-limit').textContent = 'Current automatic CODE retry limit ' + (result.retry_limit ?? 0);
-      const suggestedModel = models.has('gpt-6.3-astra') ? 'gpt-6.3-astra' : '';
-      renderModels(escalationModel, rule?.model ?? suggestedModel, false);
-      renderEfforts(escalationEffort, escalationModel.value,
-        rule?.reasoning_effort ?? (models.get(suggestedModel)?.has('medium') ? 'medium' : ''), false);
-      escalationEnabled.onchange = () => {
-        escalationRetry.disabled = escalationModel.disabled = escalationEffort.disabled = !escalationEnabled.checked;
-      };
-      escalationModel.onchange = () => {
-        renderModels(escalationModel, escalationModel.value, false);
-        const value = models.get(escalationModel.value)?.has(escalationEffort.value) ? escalationEffort.value : '';
-        renderEfforts(escalationEffort, escalationModel.value, value, false);
-      };
-      // Keep the loaded state in step with the persisted values so a role switch shows what was saved.
-      applySaved = (input, saved) => {
-        if (input.job_type === 'ESCALATION') {
-          result.escalation = input.enabled ? { ...saved as NonNullable<typeof rule>, enabled: true }
-            : result.escalation && { ...result.escalation, enabled: false };
+
+        const selection = () => {
+          const [executor, provider] = adapter.value.split('/');
+          return { executor, provider: provider || null, model: model.value || null,
+            reasoning_effort: effort.value as import('./provider-policy.js').Selection['reasoning_effort'] || null };
+        };
+        const read = () => {
+          const { executor, provider, ...choice } = selection();
+          return { job_type: type, ...(!adapter.disabled && { executor, provider }), ...choice, strategy: values.strategy };
+        };
+        let original = JSON.stringify(read());
+        return { selection, read, changed: () => JSON.stringify(read()) !== original,
+          commit() { original = JSON.stringify(read()); },
+          expire() {
+            renderModels(model, model.value, true);
+            renderEfforts(effort, model.value, effort.value, true);
+            source();
+          } };
+      }
+      const CODE = editor('CODE'), REVIEW = editor('REVIEW');
+      const changes = () => [CODE, REVIEW].filter(row => row.changed()).map(row => row.read());
+      let policyDirty = false;
+      const policyChanged = () => { policyDirty = true; defaultsForm.dataset.dirty = 'true'; };
+      async function save(policy?: unknown) {
+        if (number !== defaultsRequest || savingDefaults || busy || !project || project.readonly || project.archived) return;
+        const updates = changes();
+        const special = policy !== undefined;
+        if (special && !window.confirm(project.name + ' · ' + (policy ? 'Approve' : 'Disable') +
+            ' provider policy immediately? Pending orders and active run approvals may be invalidated.')) return;
+        if (!special && !updates.length) {
+          if (!policyDirty) delete defaultsForm.dataset.dirty;
+          feedback(saveState, policyDirty ? 'Use Approve provider policy to apply policy changes separately.' : 'No profile changes.');
           return;
         }
-        const type = input.job_type === 'CODE' ? 'CODE' : 'REVIEW';
-        result.defaults[type] = saved as typeof result.defaults[typeof type];
-        if (input.session_mode && result.session_modes)
-          result.session_modes[type] = input.session_mode as typeof result.session_modes[typeof type];
-        resetContext.checked = false;
-      };
-      escalationEnabled.dispatchEvent(new Event('change'));
-      role.dispatchEvent(new Event('change'));
-      editProviders(control('provider-policy'), result, () => {
-        const [executor, provider] = adapter.value.split('/');
-        return { executor, provider: provider || null, model: model.value || null,
-          reasoning_effort: effort.value as import('./provider-policy.js').Selection['reasoning_effort'] || null };
-      }, policy => {
-        if (number === defaultsRequest) void saveDefaults({ previous: result.providers?.approval?.id ?? null, policy },
-          policy ? 'Provider policy approved.' : 'Provider policy disabled.', { policy: true });
-      });
+        const label = special ? 'Provider policy' : 'Project ' + updates.map(row => row.job_type).join(' + ') + ' defaults';
+        savingDefaults = profileFields.disabled = openDefaults.disabled = true;
+        defaultsForm.dataset.saving = 'true';
+        feedback(saveState, 'Saving…');
+        try {
+          const saved = await request<{ binding: string }>(path + (special ? '/provider-policy' : '/ai-profiles'), {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(special ? { previous: result.providers?.approval?.id ?? null, policy }
+              : { workspace_id: workspace, agent_id: catalog.agent_id, expected: result.binding, changes: updates }),
+            signal: AbortSignal.timeout(15000),
+          });
+          if (number !== defaultsRequest) return;
+          if (special) {
+            policyDirty = false;
+            policyPanel.hidden = true;
+            if (!updates.length) delete defaultsForm.dataset.dirty;
+            feedback(saveState, 'Provider policy ' + (policy ? 'approved.' : 'disabled.') +
+              (updates.length ? ' Profile changes are still unsaved.' : '') + ' Reload AI defaults for current policy.');
+          } else {
+            result.binding = saved.binding;
+            CODE.commit();
+            REVIEW.commit();
+            if (!policyDirty) delete defaultsForm.dataset.dirty;
+            feedback(saveState, label + ' saved.' + (policyDirty ? ' Provider policy changes still need separate approval.' : ''));
+          }
+        } catch (error) {
+          if (number === defaultsRequest) feedback(saveState, label +
+            ((error instanceof TypeError || error instanceof DOMException) ? ' · Save outcome unknown. Reload before retrying.' :
+              ' not saved · ' + (error as Error).message), true);
+        } finally {
+          if (number === defaultsRequest) {
+            savingDefaults = profileFields.disabled = openDefaults.disabled = false;
+            delete defaultsForm.dataset.saving;
+          }
+        }
+      }
+      defaultsForm.onsubmit = event => { event.preventDefault(); void save(); };
+      saveDefaults.hidden = false;
+      editProviders(policyPanel, result, role => (role === 'CODE' ? CODE : REVIEW).selection(), policy => void save(policy), policyChanged);
       defaultsForm.hidden = false;
       cancelExpiry = onCatalogExpiry(catalog, () => {
-        renderModels(model, model.value, true);
-        renderEfforts(effort, model.value, effort.value, true);
-        renderModels(escalationModel, escalationModel.value, false);
-        renderEfforts(escalationEffort, escalationModel.value, escalationEffort.value, false);
-        source();
+        CODE.expire();
+        REVIEW.expire();
       });
     } catch (error) {
-      if (number === defaultsRequest) feedback(message, (error as Error).message, true);
+      if (number === defaultsRequest) feedback(defaultsMessage, (error as Error).message, true);
     }
   }
-  openDefaults.onclick = () => void loadDefaults();
-  async function saveDefaults(values: { job_type?: string; enabled?: boolean; session_mode?: string } & Record<string, unknown>,
-    success: string, { policy = false, state = saveState, failure = '' } = {}) {
-    // Report a refused save where it was triggered instead of ignoring the click.
-    const status = policy ? message : state;
-    if (!project || project.readonly || project.archived) return;
-    if (busy || !profileAgent) {
-      feedback(status, (failure ? failure + ' · ' : '') + 'Workspace data is still loading. Try again.', true);
-      return;
-    }
-    const number = defaultsRequest;
-    const fields = defaultsForm.querySelector('fieldset')!;
-    fields.disabled = true;
-    feedback(status, policy ? '' : 'Saving…');
-    try {
-      const saved = await request('/api/projects/' + project.id + (policy ? '/provider-policy' : '/ai-profiles'), {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(policy ? values : { ...values, workspace_id: select.value, agent_id: profileAgent }),
-      });
-      if (number === defaultsRequest) {
-        if (policy) closeDefaults();
-        else applySaved?.(values as { job_type: string }, saved);
-        feedback(status, success);
-      }
-    } catch (error) {
-      if (number === defaultsRequest) feedback(status, (failure ? failure + ' · ' : '') + (error as Error).message, true);
-    } finally { fields.disabled = false; }
-  }
-  defaultsForm.onsubmit = event => {
-    event.preventDefault();
-    const [executor, provider] = adapter.value.split('/');
-    void saveDefaults({ job_type: role.value, ...(!adapter.disabled && { executor, provider: provider || null }), model: model.value || null, reasoning_effort: effort.value || null,
-      strategy: strategy.value,
-      ...(!sessionSettings.hidden && { session_mode: sessionMode.value, reset_context: resetContext.checked }) },
-    'Project ' + role.value + ' defaults saved.', { failure: 'Project ' + role.value + ' defaults not saved' });
+  openDefaults.onclick = () => {
+    if (!defaultsForm.dataset.dirty || window.confirm('Discard unsaved AI defaults and reload?')) void loadDefaults();
   };
-  saveEscalation.onclick = () => {
-    const enabled = escalationEnabled.checked;
-    if (enabled && (!escalationRetry.value || !escalationRetry.reportValidity() || !escalationModel.value || !escalationEffort.value)) {
-      feedback(escalationState, 'Choose a retry within the limit, an escalation model and a reasoning effort.', true);
-      return;
-    }
-    void saveDefaults({ job_type: 'ESCALATION', enabled, ...(enabled && {
-      retry: escalationRetry.valueAsNumber, model: escalationModel.value, reasoning_effort: escalationEffort.value,
-    }) }, enabled ? 'Model escalation saved.' : 'Model escalation disabled.', { state: escalationState, failure: 'Model escalation not saved' });
-  };
+  defaultsForm.addEventListener('discard', closeDefaults);
+  new MutationObserver(() => {
+    if (!aiPanel.hidden && !defaultsForm.dataset.dirty) void loadDefaults();
+    else if (aiPanel.hidden && !savingDefaults) closeDefaults();
+  }).observe(aiPanel, { attributeFilter: ['hidden'] });
   let busy = false;
 
   let refreshPending = false;
   function setBusy(value: boolean): void {
     busy = value;
+    if (!busy && !aiPanel.hidden && defaultsForm.hidden) void loadDefaults();
+    remove.disabled = value;
     if (!busy && refreshPending && !controls.hidden) void refreshAgents();
     select.disabled = value;
     create.disabled = value || !agents.some(item => item.enabled);
@@ -484,16 +491,18 @@ export function mountWorkspaces(): (project?: Project) => void {
   function show(workspace?: Workspace, creating = false): void {
     closeDefaults();
     openDefaults.disabled = false;
+    delete form.dataset.dirty;
     openDefaults.hidden = !workspace || save.hidden;
+    defaultsMessage.textContent = workspace ? 'Model catalog · ' + workspace.name : 'Select a saved workspace in Workspaces to configure AI defaults.';
     form.hidden = !workspace && !creating;
     select.value = workspace?.id ?? '';
+    if (!creating) selectedWorkspace = select.value;
     name.value = workspace?.name ?? '';
     agent.value = workspace?.agent_id ?? '';
     directory.value = workspace?.working_directory ?? '';
     repository.value = workspace?.repository_path ?? '';
     branch.value = workspace?.main_branch ?? '';
     codeProfile.value = workspace?.code_profile ?? 'restricted';
-    reviewProfile.value = workspace?.review_profile ?? 'restricted';
     showAdministrativeStatus();
     primary.checked = workspace?.primary_workspace ?? false;
     remove.hidden = !workspace || save.hidden;
@@ -554,7 +563,7 @@ export function mountWorkspaces(): (project?: Project) => void {
     controls.hidden = true;
     retry.hidden = true;
     if (!retrying) feedback(message, '');
-    heading.textContent = current ? `Workspaces · ${current.name}` : 'Select a project to view its workspaces.';
+    heading.hidden = !!current;
     mode.textContent = [current?.archived && 'Archived', current?.readonly && 'Read-only'].filter(Boolean).join(' · ');
     mode.hidden = !mode.textContent;
     create.hidden = save.hidden = Boolean(mode.textContent);
@@ -584,16 +593,16 @@ export function mountWorkspaces(): (project?: Project) => void {
   async function mutate(deleting = false): Promise<void> {
     if (!project || busy || project.readonly || project.archived) return;
     const id = select.value;
-    if (deleting && (!id || !window.confirm('Remove this workspace assignment?'))) return;
+    if (deleting && (!id || !window.confirm(project.name + ' · Remove workspace “' + workspaces.find(item => item.id === id)?.name + '” (' + id + ')? This removes the assignment immediately.'))) return;
     const revision = generation;
     const fields: WorkspaceFields = {
       name: name.value, agent_id: agent.value, working_directory: directory.value,
       repository_path: repository.value.trim() ? repository.value : null,
       code_profile: codeProfile.value as WorkspaceFields['code_profile'],
-      review_profile: reviewProfile.value as WorkspaceFields['review_profile'],
       main_branch: branch.value.trim() ? branch.value : null, primary_workspace: primary.checked,
     };
     const path = `/api/projects/${project.id}/workspaces${id ? '/' + id : ''}`;
+    form.dataset.saving = 'true';
     setBusy(true);
     if (!deleting) feedback(message, 'Checking paths on the assigned agent…');
     try {
@@ -611,12 +620,21 @@ export function mountWorkspaces(): (project?: Project) => void {
     } catch (error) {
       if (revision === generation) feedback(message, (error as Error).message, true);
     } finally {
-      if (revision === generation) setBusy(false);
+      if (revision === generation) { delete form.dataset.saving; setBusy(false); }
     }
   }
 
-  create.addEventListener('click', () => { feedback(message, ''); show(undefined, true); name.focus(); });
+  let selectedWorkspace = '';
+  form.addEventListener('discard', () => { show(workspaces.find(item => item.id === selectedWorkspace)); feedback(message, ''); });
+  create.addEventListener('click', () => {
+    if (form.dataset.dirty && !window.confirm('Discard unsaved workspace changes?')) return;
+    feedback(message, '');
+    show(undefined, true);
+    form.dataset.dirty = 'true';
+    name.focus();
+  });
   select.addEventListener('change', () => {
+    if (form.dataset.dirty && !window.confirm('Discard unsaved workspace changes?')) { select.value = selectedWorkspace; return; }
     show(workspaces.find(item => item.id === select.value));
     feedback(message, '');
   });

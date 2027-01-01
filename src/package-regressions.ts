@@ -1,12 +1,20 @@
+import { resultBytes } from './prompt-limits.js';
+import { testRuntimes } from './test-requirements.js';
 import type { CheckpointPlan } from './checkpoint-plans.js';
 import { z } from 'zod';
 
-export const packageText = (length: number) => z.string().trim().min(1).max(length)
-  .refine(value => !value.includes('\0') && value.isWellFormed());
+// The containing document owns the byte budget. Preserve submitted evidence.
+export const packageText = z.string().min(1).refine(value =>
+  !!value.trim() && !value.includes('\0') && value.isWellFormed());
+
+// Only test for blank input. The original bytes plus a single LF are hashed
+// by the common manager, including indentation and final whitespace.
+export const packageScript = z.string().refine(value =>
+  value.trim().length > 0 && value.isWellFormed() && !value.includes('\0') && Buffer.byteLength(value) < resultBytes);
 
 export const packageRegression = z.strictObject({
-  work_package_id: z.string(), criterion_id: z.string(),
-  action: packageText(1500), expected_result: packageText(1000), evidence: packageText(1500),
+  test_runtimes: testRuntimes, work_package_id: z.string(), criterion_id: z.string(),
+  action: packageText, expected_result: packageText, evidence: packageText,
 });
 
 export type PackageRegression = z.infer<typeof packageRegression> & {

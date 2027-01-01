@@ -148,7 +148,7 @@ func directRevisionRef(git repositoryGit, ref string) (tip string, valid bool) {
 }
 
 // The standard linked-worktree layout is required for destructive operations.
-func linkedRevision(ctx context.Context, order gitAssignment, revision, path string) bool {
+func linkedWorktree(ctx context.Context, proof codeWorktree, path string) bool {
 	canonical, err := filepath.EvalSymlinks(path)
 	if err != nil || canonical != path {
 		return false
@@ -158,14 +158,12 @@ func linkedRevision(ctx context.Context, order gitAssignment, revision, path str
 		return false
 	}
 	defer dir.Close()
-	job := assignment{Directory: path, Worktree: &codeWorktree{
-		Revision: revision, Workspace: order.Workspace, Repository: order.Repository, Base: order.Base,
-	}}
-	if !verifyCodeWorktree(filepath.Dir(order.Workspace), dir, job) {
+	job := assignment{Directory: path, Worktree: &proof}
+	if !verifyCodeWorktree(filepath.Dir(proof.Workspace), dir, job) {
 		return false
 	}
 	admin, err := gitCommand(ctx, path, "rev-parse", "--absolute-git-dir").Output()
-	expected := filepath.Join(order.Repository, ".git", "worktrees", filepath.Base(path))
+	expected := filepath.Join(proof.Repository, ".git", "worktrees", filepath.Base(path))
 	return err == nil && string(admin) == expected+"\n"
 }
 
@@ -219,6 +217,8 @@ func restartGitWorktree(ctx context.Context, git repositoryGit, order gitAssignm
 		return unclear("The revision worktrees are not distinct from the main checkout.")
 	}
 	previous := filepath.Join(order.Workspace, "roadmapper-"+order.Previous)
+	oldProof := order.worktree()
+	oldProof.Revision = order.Previous
 	next := filepath.Join(order.Workspace, "roadmapper-"+order.Revision)
 	oldBranch := "refs/heads/roadmapper/" + order.Previous
 	newBranch := "refs/heads/roadmapper/" + order.Revision
@@ -259,7 +259,7 @@ func restartGitWorktree(ctx context.Context, git repositoryGit, order gitAssignm
 		oldID, dirOK := identity(previous)
 		adminID, adminOK := identity(oldAdmin)
 		if !oldRegistered || !dirOK || !adminOK || oldTip == "" ||
-			!linkedRevision(ctx, order, order.Previous, previous) || !safeRemoval(previous) {
+			!linkedWorktree(ctx, oldProof, previous) || !safeRemoval(previous) {
 			return unclear("The previous worktree and branch could not be verified for removal.")
 		}
 		if !order.SetAside && (newRegistered || newTip != "" || !missing(next) || !missing(newAdmin)) {
@@ -303,7 +303,7 @@ func restartGitWorktree(ctx context.Context, git repositoryGit, order gitAssignm
 			return true, err == nil && strings.TrimSpace(string(backlink)) == filepath.Join(previous, ".git")
 		}
 		dir, dirOK := identity(previous)
-		return true, dirOK && dir == plan.Previous && linkedRevision(ctx, order, order.Previous, previous) &&
+		return true, dirOK && dir == plan.Previous && linkedWorktree(ctx, oldProof, previous) &&
 			safeRemoval(previous) && !containsMount(previous)
 	}
 	if _, verified := verifiedPrevious(entries); !verified {
@@ -321,7 +321,7 @@ func restartGitWorktree(ctx context.Context, git repositoryGit, order gitAssignm
 		registered, valid := revisionRegistration(entries, next, newBranch)
 		tip, direct := directRevisionRef(git, newBranch)
 		if err != nil || !registered || !valid || !direct || tip != order.Base ||
-			!linkedRevision(ctx, order, order.Revision, next) {
+			!linkedWorktree(ctx, order.worktree(), next) {
 			return false
 		}
 		status, err := gitCommand(ctx, next, "status", "--porcelain=v1", "--untracked-files=all", "--ignored").Output()

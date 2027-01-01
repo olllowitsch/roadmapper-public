@@ -68,11 +68,15 @@ async function authenticated(authorization: string | undefined): Promise<boolean
 }
 
 export function projectMcpHandler(version: string) {
-  const handle = toNodeHandler(createMcpHandler(({ requestInfo }) => createProjectMcp(version, async () => {
-    if (!await authenticated(requestInfo?.headers.get('authorization') ?? undefined)) {
-      throw new ProjectError(401, 'The MCP bearer is no longer authorized.');
-    }
-  }), {
+  const handle = toNodeHandler(createMcpHandler(({ requestInfo }) => {
+    const authorization = requestInfo?.headers.get('authorization') ?? '';
+    // The scheme is case-insensitive. Keep the audit identity distinct from
+    // the stored verifier and never use client-supplied identity metadata.
+    const principal = createHash('sha256').update(authorization.replace(/^bearer /i, 'Bearer ')).digest('hex');
+    return createProjectMcp(version, async () => {
+      if (!await authenticated(authorization)) throw new ProjectError(401, 'The MCP bearer is no longer authorized.');
+    }, undefined, principal);
+  }, {
     maxRequestBodySize,
   }), { maxRequestBodySize });
 

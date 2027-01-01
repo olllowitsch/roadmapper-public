@@ -17,6 +17,7 @@ const diagnostics = {
   identity_conflict: [409, 'registration_write', 'An agent with this UUID, hostname or token already exists.'],
   rotation_conflict: [409, 'rotation_write', 'Rotation requires an existing agent UUID and a new, unused token.'],
   agent_missing: [404, 'disable_write', 'No agent with this UUID exists.', 'id'],
+  agent_busy: [409, 'disable_write', 'This agent has active work. Pause or stop the workflow, wait for the job to finish, then disable the agent.'],
   registration_prepare_failed: [503, 'registration_prepare', 'Could not prepare the new agent identity. Try again.'],
   database_unavailable: [503, 'database_connection', 'Could not connect to the agent database. Check database availability and configuration.'],
   registration_write_failed: [503, 'registration_write', 'Could not save the agent registration. Check database availability, schema and permissions.'],

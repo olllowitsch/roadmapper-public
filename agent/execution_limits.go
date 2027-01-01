@@ -1,8 +1,6 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -15,9 +13,8 @@ import (
 // M10.70: separate, configurable limits for one executor run.
 //
 //   - total: absolute runtime from the model launch preparation. Applies even
-//     while the executor is active. Default 120 minutes.
-//   - inactivity: time without executor work. Work is a model event (Claude
-//     assistant/user/result, any non-heartbeat executor output), a running or
+//     while the executor is active. Disabled unless explicitly configured.
+//   - inactivity: time without executor work. Work is a model event, a running or
 //     finished workspace tool call and a running or finished bound runner
 //     request (common runner, REVIEW runner). Heartbeat or keep-alive events
 //     alone never count; a running bound test keeps the run active for its own
@@ -37,10 +34,11 @@ type executionLimitsConfig struct {
 }
 
 const (
-	defaultTotalMinutes      = 120
 	defaultInactivityMinutes = 15
+	maxInactivityMinutes     = int((1<<63 - 1) / time.Minute)
 	minTotalMinutes          = 10
 	maxTotalMinutes          = 720
+	turnExitLimit            = 30 * time.Second
 	executionWarningLead     = 5 * time.Minute
 	executionGrace           = 30 * time.Second
 	executionLimitsEnv       = "ROADMAP_EXECUTION_LIMITS"
@@ -51,7 +49,7 @@ type executionLimits struct {
 }
 
 func defaultExecutionLimits() executionLimits {
-	return executionLimits{defaultTotalMinutes * time.Minute, defaultInactivityMinutes * time.Minute, executionWarningLead, executionGrace}
+	return executionLimits{inactivity: defaultInactivityMinutes * time.Minute, grace: executionGrace}
 }
 
 // Limits of this supervisor process. Set once from the agent configuration
@@ -59,31 +57,41 @@ func defaultExecutionLimits() executionLimits {
 var activeLimits = defaultExecutionLimits()
 
 // resolve validates the operator configuration. Missing values use the
-// defaults; the inactivity limit must stay below the total limit.
+// defaults. A positive total must outlast the inactivity limit.
 func (c *executionLimitsConfig) resolve() (executionLimits, error) {
 	limits := defaultExecutionLimits()
 	if c == nil {
 		return limits, nil
 	}
 	total, inactivity := c.TotalMinutes, c.InactivityMinutes
-	if total == 0 {
-		total = defaultTotalMinutes
+	if total != 0 && (total < minTotalMinutes || total > maxTotalMinutes) {
+		return limits, fmt.Errorf("execution_limits.total_minutes must be 0 or between %d and %d", minTotalMinutes, maxTotalMinutes)
 	}
 	if inactivity == 0 {
-		inactivity = min(defaultInactivityMinutes, total-1)
+		inactivity = defaultInactivityMinutes
+		if total > 0 {
+			inactivity = min(inactivity, total-1)
+		}
 	}
-	if total < minTotalMinutes || total > maxTotalMinutes {
-		return limits, fmt.Errorf("execution_limits.total_minutes must be between %d and %d", minTotalMinutes, maxTotalMinutes)
+	if inactivity < 1 || inactivity > maxInactivityMinutes {
+		return limits, fmt.Errorf("execution_limits.inactivity_minutes must be between 1 and %d", maxInactivityMinutes)
 	}
-	if inactivity < 1 || inactivity >= total {
-		return limits, errors.New("execution_limits.inactivity_minutes must be at least 1 and below total_minutes")
+	if total > 0 {
+		if inactivity >= total {
+			return limits, errors.New("execution_limits.inactivity_minutes must be below total_minutes")
+		}
+		limits.total = time.Duration(total) * time.Minute
+		limits.warning = executionWarningLead
 	}
-	limits.total, limits.inactivity = time.Duration(total)*time.Minute, time.Duration(inactivity)*time.Minute
+	limits.inactivity = time.Duration(inactivity) * time.Minute
 	return limits, nil
 }
 
 // The agent hands the validated limits to each job supervisor.
 func (l executionLimits) environment() string {
+	if l == (executionLimits{}) {
+		l = defaultExecutionLimits()
+	}
 	return fmt.Sprintf("%s=%d,%d", executionLimitsEnv, int(l.total/time.Minute), int(l.inactivity/time.Minute))
 }
 
@@ -102,6 +110,8 @@ func parseExecutionLimits(value string) (executionLimits, error) {
 
 func (l executionLimits) describe(reason string) string {
 	switch reason {
+	case "turn_exit":
+		return fmt.Sprintf("Model turn ended but the executor did not finish within %s. Process and runner completion were required.", min(turnExitLimit, l.inactivity))
 	case "total":
 		return fmt.Sprintf("Development execution timed out: total runtime limit of %s reached.", minutes(l.total))
 	case "inactivity":
@@ -129,6 +139,7 @@ type executionWatch struct {
 	warned    atomic.Bool
 	mu        sync.Mutex
 	fired     string
+	terminal  time.Time
 }
 
 func newExecutionWatch(limits executionLimits, cancelled func() bool, notify func(string)) *executionWatch {
@@ -154,33 +165,23 @@ func (w *executionWatch) begin() func() {
 	return func() { once.Do(func() { w.touch(); w.busy.Add(-1) }) }
 }
 
-// observe counts executor output as activity unless it consists only of
-// heartbeat or keep-alive events.
-func (w *executionWatch) observe(p []byte) {
-	if w != nil && !heartbeatOnly(p) {
-		w.touch()
+// A terminal model event is neither a process exit nor a runner receipt.
+// Only a subsequent turn start may resume work. Noise on either pipe cannot
+// extend the exit deadline, and a repeated terminal cannot reset it.
+func (w *executionWatch) modelEvent(kind string) {
+	if w == nil {
+		return
 	}
-}
-
-func heartbeatOnly(p []byte) bool {
-	for line := range bytes.SplitSeq(p, []byte{'\n'}) {
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
-		var event struct{ Type, Subtype string }
-		if json.Unmarshal(line, &event) != nil {
-			return false
-		}
-		kind, sub := strings.ToLower(event.Type), strings.ToLower(event.Subtype)
-		switch {
-		case kind == "heartbeat" || kind == "keepalive" || kind == "keep_alive" || kind == "ping":
-		case kind == "system" && (sub == "heartbeat" || sub == "keepalive" || sub == "keep_alive" || sub == "ping"):
-		default:
-			return false
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	switch kind {
+	case "turn.started":
+		w.terminal = time.Time{}
+	case "turn.completed", "turn.failed":
+		if w.terminal.IsZero() {
+			w.terminal = time.Now()
 		}
 	}
-	return true
 }
 
 // reason returns the limit that stopped the run, if any. It is sticky:
@@ -196,8 +197,10 @@ func (w *executionWatch) reason() string {
 	}
 	now := time.Now()
 	switch {
-	case now.Sub(w.start) >= w.limits.total:
+	case w.limits.total > 0 && now.Sub(w.start) >= w.limits.total:
 		w.fired = "total"
+	case !w.terminal.IsZero() && now.Sub(w.terminal) >= min(turnExitLimit, w.limits.inactivity):
+		w.fired = "turn_exit"
 	case w.busy.Load() == 0 && now.Sub(time.Unix(0, w.last.Load())) >= w.limits.inactivity:
 		w.fired = "inactivity"
 	}
@@ -206,7 +209,7 @@ func (w *executionWatch) reason() string {
 
 // warning reports (and journals once) the final minutes before the total limit.
 func (w *executionWatch) warning() bool {
-	if w == nil || w.limits.warning <= 0 || w.limits.warning >= w.limits.total ||
+	if w == nil || w.limits.total <= 0 || w.limits.warning <= 0 || w.limits.warning >= w.limits.total ||
 		time.Since(w.start) < w.limits.total-w.limits.warning {
 		return false
 	}
@@ -241,15 +244,4 @@ func (w *executionWatch) toolNotice() string {
 	}
 	return fmt.Sprintf("\n[Roadmapper] Less than %s remain before the %s total runtime limit. Finish now: keep the worktree consistent and report results and open checks.",
 		minutes(w.limits.warning), minutes(w.limits.total))
-}
-
-// activityWriter forwards executor output and records it as activity.
-type activityWriter struct {
-	out interface{ Write([]byte) (int, error) }
-	w   *executionWatch
-}
-
-func (a activityWriter) Write(p []byte) (int, error) {
-	a.w.observe(p)
-	return a.out.Write(p)
 }

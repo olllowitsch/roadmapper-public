@@ -44,9 +44,11 @@ export type Receipt = {
   activation_started: boolean;
 };
 
+export const supportsProjectImport = (version: number) => [49, 50, 51, 52, 53, 54, 55, 56].includes(version);
+
 async function schema(client: Client, pkg: Package) {
   const { rows: [{ version }] } = await client.query('SELECT max(version) AS version FROM public.schema_migrations');
-  if (![49, 50, 51, 52, 53, 54, 55, 56].includes(version) || version < pkg.manifest.source.schema) {
+  if (!supportsProjectImport(version) || version < pkg.manifest.source.schema) {
     throw new ProjectError(409, 'Native project import requires target schema 049 through 056 and support for the source schema.');
   }
 }

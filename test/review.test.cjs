@@ -316,9 +316,11 @@ test('service markers survive repeated, reordered and list-prefixed legacy snaps
       assert.equal(strictRequested(snapshot), true, source);
       assert.equal(strictPairRequested(snapshot), source.includes(pair), source);
       assert.equal(isDeferrablePersonal(criterion), false, source);
-      const define = () => readDefinition({ acceptance_criteria: 'Other;\n' + source });
-      if (source.includes('Deferrable')) assert.throws(define, /separate acceptance criteria/, source);
-      else assert.doesNotThrow(define);
+      // New PLAN keeps literal criterion text. Only the historical verifier
+      // interprets the service markers and must still reject an unproved PASS.
+      const sourceText = 'Other;\n' + source;
+      assert.equal(readDefinition({ acceptance_criteria: sourceText }).acceptance_criteria, sourceText);
+      assert.equal(reviewSnapshot('r',sourceText).criteria[1].text, source);
 
       const claim = { id: criterion.id, verdict: 'PASS', evidence: 'Model claim' };
       const result = JSON.stringify({ version: 1, job: 'job', revision: 'r', snapshot: snapshot.hash,

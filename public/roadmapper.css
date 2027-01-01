@@ -37,22 +37,7 @@
 .panel-body dl { margin: 0; }
 .panel-body dt { font-weight: 650; }
 .panel-body dd { margin: .15rem 0 .65rem; overflow-wrap: anywhere; }
-#details { height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr); }
-#detail-content { grid-row: 2; }
-#detail-tabs { display: flex; overflow: auto; background: var(--ui-subtle); border-bottom: 1px solid var(--ui-border); }
-#detail-tabs[hidden] { display: none; }
-#detail-tabs button {
-  font: inherit;
-  font-size: .85rem;
-  white-space: nowrap;
-  color: var(--ui-text);
-  background: transparent;
-  cursor: pointer;
-  padding: .35rem .5rem;
-  border: 0;
-  border-bottom: 2px solid transparent;
-}
-#detail-tabs button[aria-selected="true"] { border-color: var(--ui-accent); font-weight: 650; }
+#details, #detail-content, #roadmap-panel { height: 100%; min-height: 0; min-width: 0; }
 .dapp-tab-panel.panel-body { overflow: auto; }
 
 /* Let the workspace constrain the preferred width while BrosoftUI handles the drag. */
@@ -97,10 +82,12 @@
 .project-controls :disabled, .project-actions :disabled { opacity: .6; cursor: default; }
 #new-project { justify-self: start; }
 #project-archive { margin-top: .2rem; }
-#project-archive summary { cursor: pointer; }
 .project-archive-label { display: block; margin-top: .35rem; }
-#project-heading { margin: 0 0 .45rem; font-size: 1rem; }
 #project-form { max-width: 44rem; }
+#environment-form > :is(p, .project-actions) { grid-column: 1 / -1; }
+#environment-status { font-size: .85rem; overflow-wrap: anywhere; }
+#environment-status[data-status="Error"] { font-weight: 700; }
+#project-roles button, #environment-roles { overflow-wrap: anywhere; max-width: 100%; }
 #project-form fieldset, #context-form fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 #project-form label, .project-controls > label { font-weight: 650; }
 #project-form textarea { width: 100%; resize: vertical; }
@@ -117,9 +104,6 @@
 #version-name { min-width: 0; }
 #history-revision { max-width: 100%; }
 #roadmap-tree-label, #roadmap-heading { margin: 0 0 .45rem; font-size: 1rem; }
-#auto-workflow { position: sticky; top: 0; z-index: 1; width: 100%; }
-#roadmap-form #auto-release { width: auto; }
-.auto-release-marker { font-size: .85rem; }
 #roadmap-tree { --roadmap-toggle-width: 1.6rem; }
 #roadmap-tree, #roadmap-tree ul { margin: .25rem 0; list-style: none; padding: 0; }
 #roadmap-tree ul { margin-inline-start: .65rem; padding-inline-start: .45rem; border-inline-start: 1px solid var(--ui-border); }
@@ -130,6 +114,16 @@
 .roadmap-branch { display: flex; align-items: baseline; }
 .roadmap-branch:not(:has(.roadmap-toggle:not([hidden]))) { padding-inline-start: var(--roadmap-toggle-width); }
 #roadmap-tree .roadmap-toggle { flex: 0 0 var(--roadmap-toggle-width); width: auto; }
+#roadmap-tree [data-report] {
+  flex: 0 0 auto;
+  width: auto;
+  max-width: 45%;
+  font-size: .8rem;
+  font-weight: 650;
+  text-align: end;
+  text-decoration: underline;
+  text-underline-offset: .15em;
+}
 #roadmap-tree button[aria-current="true"] { background: var(--ui-selected); }
 #roadmap-tree > li > .roadmap-branch > .roadmap-entry { font-weight: 700; }
 #roadmap-tree ul .roadmap-entry { font-weight: 400; }
@@ -144,27 +138,15 @@
 .roadmap-tabs { display: flex; flex: none; flex-wrap: wrap; gap: .25rem; }
 .roadmap-tabs button[aria-selected="true"] { font-weight: 650; }
 #roadmap-actions[hidden] { display: none; }
-#roadmap-content { display: contents; }
-#roadmap-panel:not([hidden]):has(#definition-panel:not([hidden])) {
-  display: flex;
-  flex-direction: column;
-  overflow: clip;
-  overflow-wrap: anywhere;
-}
-#roadmap-content:has(#definition-panel:not([hidden])) {
-  display: block;
-  overflow: auto;
-  flex: 1;
-}
-#roadmap-panel > #roadmap-message { flex: none; }
-#roadmap-panel[data-scroll-actions]:not([hidden]):has(#definition-panel:not([hidden])) {
-  overflow: auto;
-  scroll-padding-block: .35rem;
-  display: block;
-}
-#roadmap-panel[data-scroll-actions] > #roadmap-content:has(#definition-panel:not([hidden])) {
-  overflow: visible;
-}
+#roadmap-panel { display: flex; flex-direction: column; overflow: clip; overflow-wrap: anywhere; }
+#roadmap-content { flex: 1 1 0; min-height: 0; overflow: auto; }
+#roadmap-content:has(#jobs-panel:not([hidden])) { display: flex; flex-direction: column; overflow: hidden; }
+#roadmap-panel > #roadmap-message { flex: none; max-height: 20%; overflow: auto; }
+.roadmap-tabs[hidden] { display: none; }
+.roadmap-tabs { margin-bottom: .35rem; }
+#roadmap-panel[data-scroll-actions] > #roadmap-actions { flex-wrap: nowrap; overflow-x: auto; align-items: center; }
+#roadmap-panel[data-scroll-actions] > #roadmap-actions > * { flex: none; }
+#roadmap-panel[data-scroll-actions] #actions-heading { display: none; }
 #roadmap-panel > #roadmap-actions {
   flex: none;
   margin: 0 0 .45rem;
@@ -182,20 +164,20 @@
   text-overflow: ellipsis;
   vertical-align: bottom;
 }
-#roadmap-form #checkpoint-accept, #roadmap-form #actions-heading,
+#roadmap-form #actions-heading,
 #roadmap-actions:not(:has(button:not([hidden]))) { display: none; }
 @media (max-height: 540px) {
   #roadmap-panel > #roadmap-actions { gap: .15rem; font-size: .85rem; }
   #roadmap-actions button { padding: .15rem .25rem; }
 }
-#definition-panel textarea, #review-instructions textarea {
+#definition-panel textarea {
   field-sizing: content;
   min-height: 3lh;
   resize: none;
   overflow: hidden;
   overflow-wrap: anywhere;
 }
-#definition-panel label, #review-instructions label { font-weight: 650; }
+#definition-panel label { font-weight: 650; }
 .definition-toggle { margin-block: .2rem; }
 .definition-markdown { line-height: 1.55; overflow-wrap: anywhere; margin-bottom: 1rem; }
 .definition-markdown > * { margin-block: .4rem; }
@@ -226,14 +208,14 @@
   border: 1px solid var(--ui-border);
   padding: .45rem;
 }
-#acceptance-progress, #checkpoint-git-status { overflow-wrap: anywhere; }
-#roadmap-panel:has(#jobs-panel:not([hidden])) #checkpoint-git-status { display: none; }
 
 .status-icon[data-status="concept"] { color: var(--ui-muted); }
 .status-icon[data-status="in_progress"] { color: var(--status-warning); }
+.status-icon[data-status="provisional"] { color: var(--status-warning); }
 .status-icon[data-status="accepted"] { color: var(--status-success); }
 .status-icon[data-status="concept"]::before { content: "○"; }
 .status-icon[data-status="in_progress"]::before { content: "◉"; }
+.status-icon[data-status="provisional"]::before { content: "✓"; }
 .status-icon[data-status="accepted"]::before { content: "✓"; }
 #roadmap-tree .roadmap-entry {
   display: grid;
@@ -264,14 +246,11 @@
   font: inherit;
   overflow-wrap: anywhere;
 }
-#roadmap-progress:empty { display: none; }
 
 #workspace-heading { margin: 0 0 .45rem; font-size: 1rem; overflow-wrap: anywhere; }
 #workspace-select, #workspace-agent { max-width: 100%; }
 #workspace-form fieldset, #agent-form fieldset { display: grid; gap: .35rem; max-width: 44rem; min-width: 0; border: 0; padding: .5rem 0; margin: 0; }
 #workspace-form :is(input, select) { font: inherit; }
-#agents-table { border-collapse: collapse; text-align: start; }
-#agents-table :is(th, td) { text-align: start; padding: .25rem .5rem; border-bottom: 1px solid var(--ui-border); }
 #agents-message:empty { display: none; }
 
 #roadmap-panel:not([hidden]):has(#jobs-panel:not([hidden])),
@@ -283,7 +262,7 @@
   min-width: 0;
   overflow: hidden;
 }
-#roadmap-panel:has(#jobs-panel:not([hidden])) :is(#roadmap-heading, #roadmap-metadata, #roadmap-mode) {
+#roadmap-panel:has(#jobs-panel:not([hidden])) :is(#roadmap-tools, #roadmap-heading, #roadmap-metadata, #roadmap-mode) {
   margin: 0;
   white-space: nowrap;
   overflow: hidden;
@@ -308,14 +287,14 @@
 #job-output [data-stream=stderr] { color: var(--status-error); }
 #job-details pre { max-height: 16rem; }
 .job-toolbar, #job-tabs { display: flex; align-items: center; gap: .3rem; flex: none; }
-.job-toolbar:has(+ #helper-summary[hidden]) > button { display: none; }
+.job-toolbar:has(~ #helper-summary[hidden]) > button { display: none; }
 .job-toolbar { min-height: 28px; overflow: auto; white-space: nowrap; }
 #job-tabs button[aria-selected=true] { font-weight: bold; }
 #job-dialog { width: min(34rem, 95vw); max-height: 92vh; overflow: auto; }
 #job-dialog select { max-width: 100%; }
 #helper-start { margin-top: .5rem; }
 /* The table gets its exact pixel sum from Brosoft. Constrain only the scroll container. */
-:is(#job-grid, #sample-panel) .dg { width: max-content; max-width: 100%; }
+:is(#job-grid, #backlog-grid, .host-grid) .dg { width: max-content; max-width: 100%; }
 #job-grid .dg-scroll { overscroll-behavior: contain; }
 #job-grid .dg-row { cursor: pointer; }
 #job-grid .dg-row > td { height: 25px; line-height: 18px; }
@@ -337,7 +316,6 @@
   .job-tokens-partial > strong::before { content: "◐"; font-size: 13px; }
 }
 .job-status[hidden] { display: none; }
-#checkpoint-plan-progress .job-status { margin-inline-end: 0.3em; }
 .job-status { display: inline-block; vertical-align: middle; }
 .job-status[data-status="queued"]::before { content: "○"; }
 .job-status[data-status="completed"]::before { content: "✓"; color: var(--status-success); }
@@ -391,19 +369,16 @@
   padding-inline-start: 1rem;
 }
 
-#acceptance-dialog, #revision-restart-dialog, #agent-provisioning {
+#agent-provisioning {
   width: min(42rem, calc(100% - 2rem));
   max-height: calc(100% - 2rem);
   border: 1px solid var(--ui-border);
   overflow: auto;
 }
 #agent-provisioning code { overflow-wrap: anywhere; }
-#revision-restart-form label { display: block; margin-top: .35rem; }
-#revision-restart-form textarea { width: 100%; font: inherit; resize: vertical; }
-#revision-new-definition { min-width: 0; margin-top: .75rem; }
 
-:is(#health-table, #sessions-table) { border-collapse: collapse; }
-:is(#health-table, #sessions-table) :is(th, td) {
+#sessions-table { border-collapse: collapse; }
+#sessions-table :is(th, td) {
   border-bottom: 1px solid var(--ui-border);
   padding: .3rem .5rem;
   text-align: start;
@@ -457,104 +432,6 @@
   content: "✕ ";
   content: "✕ " / "";
   font-weight: 700;
-}
-
-#roadmap-panel:has(#review-panel:not([hidden])) {
-  scrollbar-gutter: stable;
-  overflow-wrap: anywhere;
-}
-#roadmap-panel:has(#review-panel:not([hidden])) :is(.checkpoint-base, #checkpoint-git-status[data-status="succeeded"]) {
-  display: none;
-}
-#roadmap-form:has(#review-panel:not([hidden])) { max-width: none; }
-#roadmap-form:has(#review-panel:not([hidden]) #criterion-decisions:not([hidden])) > #roadmap-actions:not([hidden]) {
-  /* Keep the scroll range while a candidate check hides the bottom actions. */
-  display: flex;
-  min-block-size: calc(1lh + .6rem + 2px);
-}
-#review-panel { container-type: inline-size; }
-#review-job { width: 100%; font: inherit; }
-#review-panel details { margin-top: .45rem; border-top: 1px solid var(--ui-border); }
-#review-panel summary { cursor: pointer; padding: .3rem 0; font-weight: 600; }
-#review-panel pre, #development-run pre, .review-text { white-space: pre-wrap; margin: .25rem 0; }
-#review-panel pre, #review-technical > div { font-size: .9rem; }
-#review-panel pre, #development-run pre { max-height: 24rem; overflow: auto; background: var(--ui-subtle); padding: .5rem; }
-#development-run { overflow-wrap: anywhere; }
-#review-technical > div:not(:empty) { margin-bottom: .35rem; }
-#review-instructions label { display: none; }
-#review-candidate { white-space: pre-line; }
-#review-technical:has(#review-candidate.dialog-error:not([hidden])) summary { color: var(--status-error); }
-.review-validity { display: flex; align-items: baseline; gap: .55rem; margin: .55rem 0; }
-.review-validity strong { flex: none; background: var(--ui-selected); padding: .1rem .4rem; border-radius: 2px; }
-.review-validity[data-status="invalid"] strong { color: var(--status-error); }
-.review-validity[data-status="stale"] strong { color: var(--status-warning); }
-.review-totals { display: flex; flex-wrap: wrap; gap: .35rem; margin-bottom: .5rem; }
-#review-panel [data-verdict] {
-  font-size: .85rem;
-  font-weight: 650;
-  color: var(--ui-muted);
-}
-.review-totals [data-verdict] {
-  padding: .2rem .45rem;
-  background: color-mix(in srgb, currentColor 9%, var(--ui-surface));
-  border-radius: 3px;
-}
-#review-panel [data-verdict="PASS"] { color: var(--status-success); }
-#review-panel [data-verdict="FAIL"], .review-finding :is([data-severity="high"], [data-severity="critical"]) { color: var(--status-error); }
-#review-panel [data-verdict="BLOCKED"], .review-finding [data-severity="medium"] { color: var(--status-warning); }
-[data-verdict="PASS"]::before { content: "✓ " / ""; }
-[data-verdict="FAIL"]::before { content: "✕ " / ""; }
-[data-verdict="BLOCKED"]::before { content: "⊘ " / ""; }
-[data-verdict="MANUAL_REQUIRED"]::before { content: "◇ " / ""; }
-#review-evidence h4, #criterion-decisions h4 { margin: .7rem 0 .15rem; }
-.review-row {
-  display: grid;
-  grid-template-columns: 11rem minmax(0, 1fr);
-  align-items: baseline;
-  padding: .4rem 0;
-  border-top: 1px solid var(--ui-border);
-}
-.review-row strong { font-weight: 600; }
-.review-row .review-text { margin: 0; }
-.review-row small { color: var(--ui-muted); }
-.review-finding { border-inline-start: 3px solid var(--ui-border); padding-inline-start: .45rem; }
-@container (max-width: 32rem) {
-  .review-row { grid-template-columns: 1fr; gap: .12rem; }
-  .review-totals { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr); }
-}
-@container (max-width: 20rem) {
-  .review-totals { display: flex; }
-  .review-validity { flex-wrap: wrap; }
-}
-
-#criterion-status:not([hidden]) {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: .15rem .5rem;
-  margin-top: .35rem;
-}
-#criterion-status small { grid-column: 1 / -1; color: var(--ui-muted); }
-.criterion-row {
-  grid-template-columns: 7rem minmax(0, 1fr) 6rem;
-  align-items: start;
-  gap: .5rem;
-}
-.criterion-row > span { font-size: .85rem; line-height: 1.15rem; min-height: 2.3rem; }
-.criterion-row > div > span:not(:empty) { display: block; font-size: .85rem; }
-.criterion-row button { width: 100%; min-height: 2rem; font-size: .85rem; }
-.criterion-row button[aria-disabled="true"] { color: var(--ui-muted); cursor: default; }
-.criterion-row button[aria-busy="true"] { cursor: progress; }
-@container (max-width: 32rem) {
-  .criterion-row { grid-template-columns: minmax(0, 1fr) 6rem; gap: .15rem; }
-  .criterion-row > div { grid-column: 1 / -1; }
-  .criterion-row button { grid-area: 1 / 2; }
-  #criterion-status:not([hidden]) { grid-template-columns: 1fr; }
-}
-@container (max-width: 36rem) {
-  .bound-review { display: grid; grid-template-columns: 7rem 1fr; min-height: calc(2lh + .2rem); }
-}
-@container (max-width: 20rem) {
-  .bound-review { grid-template-columns: 1fr; min-height: calc(3lh + .75rem); }
 }
 
 /* Brosoft scopes its spinner tokens to .dg. Keep the same animation and
@@ -617,12 +494,7 @@
 #dashboard th { background: var(--ui-subtle); }
 #dashboard button { font: inherit; color: inherit; background: transparent; padding: 0; border: 0; text-align: left; text-decoration: underline; cursor: pointer; }
 #dashboard-archive { margin-top: 1rem; }
-.dapp-workspace__content[hidden], .global-detail [data-track-key="installation"],
-.global-detail [data-track-key="installation"] + .dpl-splitter, .global-detail #detail-tabs,
-.global-detail [data-panel-id="details"] > .dpl-panel__header { display: none; }
-.global-detail [data-track-key="details"] { grid-column: 1 / -1; }
-.global-detail [data-panel-id="details"], .global-detail #details { grid-template-rows: minmax(0, 1fr); }
-.global-detail #detail-content { grid-row: 1; }
+.dapp-workspace__content[hidden] { display: none; }
 
 #backlog-grid { max-width: 100%; overflow: auto; margin-block: .5rem; }
 #backlog-form { max-width: 50rem; }
@@ -631,16 +503,180 @@
 #backlog-form :is(input, select, textarea) { min-width: 0; font: inherit; }
 #backlog-form button { justify-self: start; }
 
-#checkpoint-planning select { max-width: 100%; }
-#checkpoint-plan-progress details { margin-block: .4rem; }
-#checkpoint-plan-progress [data-plan-job] { margin-block: .5rem; overflow-wrap: anywhere; }
-#checkpoint-plan-progress [data-plan-job] small { display: block; }
-#development-preview-dialog { width: min(52rem, 92vw); max-height: 92vh; }
-#development-base { max-width: 100%; }
-#development-preview { max-height: 55vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 #planning-review-dialog { width: min(58rem, 92vw); max-height: 92vh; }
 #planning-review-dialog form, #planning-review-profile, #planning-review-result article { margin-block: 0.75rem; }
 #planning-review-profile label, #planning-review-result article label { display: block; }
 #planning-review-result textarea { display: block; width: 100%; box-sizing: border-box; }
 #planning-review-result { overflow-wrap: anywhere; }
+
+/* Settings and contextual views share the existing shell's type and colours. */
+.dapp-header { flex-wrap: wrap; gap: .35rem; }
+.dapp-header :is(button, a) { white-space: nowrap; }
+#settings-feedback {
+  position: fixed; top: 3rem; right: 1rem; z-index: 4;
+  padding: .6rem 1rem; background: var(--ui-surface); border: 1px solid var(--status-success);
+}
+#settings-feedback:empty { display: none; }
+#project-settings, #settings-dialog, dialog.detail-view {
+  width: min(78rem, 96vw); max-height: 94dvh;
+  padding: 1rem; border: 1px solid var(--ui-border); color: var(--ui-text);
+  overflow-wrap: anywhere;
+}
+#project-settings[open] {
+  height: min(48rem, 90vh); display: grid; grid-template-rows: auto auto minmax(0, 1fr);
+}
+#project-settings > [role=tabpanel]:not([hidden]) {
+  display: grid; grid-template-rows: minmax(0, 1fr) auto; min-width: 0; min-height: 0; overflow: hidden; padding: 0;
+}
+#project-settings :is(input, select, textarea) { max-width: 100%; }
+#workflow-settings label { display: block; margin-top: .5rem; }
+#workflow-settings fieldset { min-width: 0; margin-block: .5rem; }
+#project-settings h2, #settings-dialog :is(h2,h3), .settings-title h3 { font-size: 1.05rem; margin: .35rem 0; }
+.settings-title { display: flex; justify-content: space-between; gap: .75rem; align-items: baseline; }
+.settings-title > button { flex: none; }
+#project-tabs { display: flex; flex-wrap: wrap; margin-top: .5rem; border-bottom: 1px solid var(--ui-border); }
+#project-tabs button { font: inherit; background: transparent; padding: .45rem; border: 0; border-bottom: 2px solid transparent; }
+#project-tabs [aria-selected=true] { border-color: var(--ui-accent); font-weight: 650; }
+#settings-form { max-width: 40rem; }
+#mcp-settings-form { margin-top: 1rem; }
+#mcp-mode-help ul { margin-block: .4rem; padding-inline-start: 1.4rem; }
+#mcp-settings-form .project-actions { align-items: center; gap: .5rem; margin-bottom: .4rem; }
+#system-panel { margin-top: 1rem; overflow-x: auto; }
+#system-panel dl:not([hidden]) { display: grid; grid-template-columns: auto 1fr; gap: .35rem; }
+#system-panel dd { margin: 0; }
+#codex-quota { flex-wrap: wrap; }
+#version-controls:not([hidden]) { grid-template-columns: auto minmax(0, 1fr); align-items: center; }
+.checkpoint-state { grid-column: 2 / -1; font-size: .8rem; color: var(--ui-accent); }
+.checkpoint-state:empty { display: none; }
+.detail-view pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+[data-detail] > button { max-width: 100%; margin-block: .25rem; }
+
+#roadmap-tools[hidden] { display: none; }
+#roadmap-panel:has(#jobs-panel:not([hidden])) #roadmap-tools { display: none; }
+@media (max-height: 500px) {
+  #roadmap-panel:has(#jobs-panel:not([hidden])) { padding-block: .2rem; }
+  #roadmap-panel:has(#jobs-panel:not([hidden])) #roadmap-metadata { display: none; }
+  .dapp-header { padding-block: .1rem; }
+}
+
+/* Only the dialog body owns vertical scrolling. */
+.dapp-shell dialog[open]:not(#project-settings) {
+  display: flex; flex-direction: column; overflow: hidden;
+  max-height: calc(100dvh - 2rem); max-width: calc(100vw - 2rem);
+}
+.dapp-shell dialog[open] > form:only-child {
+  display: flex; flex-direction: column; margin: 0; min-height: 0;
+}
+#project-settings[open] { overflow: hidden; height: min(52rem, 94dvh); }
+#settings-dialog[open] { height: min(52rem, 94dvh); }
+.dialog-body { flex: 1 1 auto; min-height: 0; min-width: 0; overflow: auto; padding: .6rem .25rem; overscroll-behavior: contain; }
+.dialog-footer {
+  display: flex; align-items: center; justify-content: flex-end; gap: .6rem;
+  flex: none; min-height: 3.25rem; border-top: 1px solid var(--ui-border); padding-top: .5rem;
+}
+.dialog-footer > div:first-child:not(.project-actions) { margin-right: auto; max-height: 16dvh; overflow: auto; }
+.dialog-footer > div > * { margin-block: 0; }
+.dialog-footer > div:first-child { min-width: 0; }
+#project-settings .dialog-footer > div { flex: 1 1 0; }
+#project-settings .dialog-footer > div > * { margin: 0; }
+#project-settings .dialog-footer { height: 3.8rem; }
+#project-settings .dialog-footer > div { max-height: 3rem; }
+.dialog-footer button { flex: none; padding: .35rem .7rem; }
+.dialog-footer > button:first-of-type:not(:last-child) { font-weight: 650; }
+.dialog-footer .no-editor, .dapp-shell [hidden] { display: none; }
+.settings-title { flex: none; min-width: 0; }
+.settings-title :is(h2,h3), dialog > :is(h2,h3), dialog > form > h3 {
+  margin: .25rem 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; max-width: 100%;
+}
+.settings-title :is(h2,h3) { flex-shrink: 1; }
+#project-tabs { margin: 0; }
+#project-settings :is(input, select, textarea), #settings-dialog :is(input, select) { min-width: 0; font: inherit; }
+#project-settings :is(input, select, textarea):not([type=checkbox]), #settings-dialog :is(input, select) { padding: .25rem; }
+.field-rows:not([hidden]), #settings-form, #workspace-form fieldset, #agent-form fieldset, #project-form fieldset,
+#context-form fieldset, #project-archive, #product-version-form:not([hidden]), #weekly-protection:not([hidden]) {
+  display: grid; grid-template-columns: min(34%, 16rem) minmax(0,1fr); align-items: center; gap: .4rem .8rem;
+  max-width: 58rem;
+}
+#weekly-reserve-setting:not([hidden]) { display: contents; }
+#quota-source { max-width: 100%; width: 100%; }
+#workflow-settings label, .project-archive-label { margin-top: 0; }
+#workflow-settings > div:not(:empty), #project-archive, #projects-panel .project-actions { margin-block: .5rem; }
+#workflow-settings input[type=checkbox], #workspace-primary { justify-self: start; }
+:is(#workspace-form, #project-form, #weekly-protection)
+  :is(p, .project-actions, [role=status], [data-detail], label:has(input)) { grid-column: 1 / -1; }
+#backlog-form label:not([hidden]), #backlog-transfer label, #provider-policy label {
+  display: grid; grid-template-columns: min(34%, 16rem) minmax(0,1fr); align-items: center; gap: .4rem; margin-block: .3rem;
+}
+#provider-policy input[type=checkbox] { justify-self: start; }
+#workspace-controls > .project-actions, #projects-panel .project-actions { margin-block: .5rem; }
+#project-ai-form fieldset { border: 0; padding: 0; margin: .75rem 0; min-width: 0; }
+.ai-scroll { overflow-x: auto; }
+#ai-profiles { border-collapse: collapse; table-layout: fixed; width: 100%; min-width: 32rem; }
+#ai-profiles :is(td,th) { text-align: left; padding: .35rem; border-bottom: 1px solid var(--ui-border); }
+#ai-profiles th:first-child { width: 11rem; }
+#ai-profiles select { width: 100%; }
+#provider-policy { margin-top: 1rem; border-top: 1px solid var(--ui-border); }
+#system-panel { overflow: visible; }
+#system-panel :is(p,h4) { margin: .45rem 0; }
+.host-grid, #backlog-grid { height: clamp(12rem, 35dvh, 23rem); min-width: 0; overflow: hidden; }
+#agents-table { height: clamp(12rem, 56dvh, 35rem); }
+:is(.host-grid, #backlog-grid) :is(td,th,button,span) {
+  white-space: nowrap; word-break: normal; overflow-wrap: normal;
+}
+.host-grid td { overflow: hidden; text-overflow: ellipsis; }
+.host-grid button + button { margin-left: .3rem; }
+#roadmap-progress { display: flex; align-items: center; gap: .4rem; white-space: nowrap; font-size: .95rem; }
+#progress-count { font-weight: 600; }
+#roadmap-progress { position: sticky; top: 0; background: var(--ui-surface); z-index: 1; padding-block: .35rem; }
+/* The Brosoft panel scrolls. A second overflow container would trap the sticky row. */
+#installation { container-type: inline-size; overflow: visible; }
+@container (max-width: 260px) {
+  #roadmap-progress { font-size: .8rem; gap: .15rem; flex-wrap: wrap; }
+}
+@media (max-height: 480px) {
+  .dapp-shell dialog[open] { padding: .45rem; }
+  .dialog-footer { min-height: 2.4rem; padding-top: .25rem; }
+  #project-tabs button { padding: .2rem .4rem; }
+}
+
+#job-grid td[data-key="validation_summary"] { white-space: normal; font-size: .82rem; }
+
+
+#helper-summary:has([data-raw-result]) {
+  font: inherit;
+  white-space: normal;
+}
+:is(#development-panel, #helper-summary) { overflow-wrap: anywhere; }
+#development-panel [hidden] { display: none; }
+#development-panel .development-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+  align-items: center;
+  margin-block: .5rem;
+}
+#development-panel .development-actions label { margin: 0; }
+#development-panel #development-auto { width: auto; }
+#development-panel [data-action=start], #development-panel [data-action=correct] { font-weight: 650; }
+#development-panel textarea { display: block; box-sizing: border-box; }
+#development-panel progress { width: 100%; }
+#development-panel code:not(:empty) { display: block; margin-block: .4rem; }
+:is(#development-panel, #helper-summary) :is(details, p, ul) { margin-block: .25rem; }
+:is(#development-panel, #helper-summary) :is(details, article) { padding-block: .2rem; border-top: 1px solid var(--ui-border); }
+:is(#development-panel, #helper-summary) details > :not(summary) { margin-inline-start: .9rem; }
+:is(#development-panel, #helper-summary) summary { cursor: pointer; }
+:is(#development-panel, #helper-summary) h4 { margin-block: .5rem .15rem; white-space: pre-wrap; }
+:is(#development-panel, #helper-summary, #roadmap-tree) [data-verdict=FAIL] { color: var(--status-error); }
+:is(#development-panel, #helper-summary, #roadmap-tree) [data-verdict=BLOCKED] { color: var(--status-warning); }
+:is(#development-panel, #helper-summary, #roadmap-tree) [data-verdict=PASS] { color: var(--status-success); }
+:is(#development-panel, #helper-summary, #roadmap-tree) [data-verdict=OPEN] { color: var(--ui-muted); }
+:is(#development-panel, #helper-summary, #history-receipt) pre {
+  padding: .5rem;
+  background: var(--ui-subtle);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#development-panel[data-stale] > section > :is(progress, code, [role=status], #development-summary),
+#development-panel[data-stale] [data-suggestion] button,
+#development-panel[data-stale] #development-checkpoints, #history-receipt:empty { display: none; }

@@ -3,19 +3,21 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 )
 
-// Codex keeps network disabled. Only this child gets TCP, inside an empty
-// network namespace. The request is stdin data, never a host shell argument.
+// Codex stays offline. A linked Development test may use the host network
+// after live authorization. Other children must have a private network.
 const reviewNamespaceProof = "Private REVIEW namespaces verified\n"
 const reviewTestReady = "Private REVIEW runtime ready\n"
 
@@ -23,7 +25,11 @@ const reviewPrelude = testRuntimePrelude + `
 set -eu
 [ "$(id -u)" -ne 0 ]
 for ns in pid net mnt user ipc uts; do
- [ "$(readlink /proc/self/ns/$ns)" != "$1" ]
+ if [ "$ns" = net ] && [ "${ROADMAP_VALIDATION_PROFILE:-}" = development ]; then
+   [ "$(readlink /proc/self/ns/net)" = "$1" ]
+ else
+   [ "$(readlink /proc/self/ns/$ns)" != "$1" ]
+ fi
  shift
 done
 grep -Eq '^NoNewPrivs:[[:blank:]]+1$' /proc/self/status
@@ -33,7 +39,13 @@ grep -Eq '^CapEff:[[:blank:]]+0+$' /proc/self/status
 printf 'Private REVIEW namespaces verified\n'
 mkdir -p /tmp/home /tmp/cache 2>/dev/null || runtime_failed temp
 runtime_ready "${REVIEW_REQUIREMENTS:-}"
-if test "${REVIEW_PROBE:-}" != 1; then runtime_cache; fi
+if test "${REVIEW_PROBE:-}" != 1; then
+ case "${ROADMAP_VALIDATION_PROFILE:-},${REVIEW_REQUIREMENTS:-}," in
+   development,*,npm,*|development,npm,*) runtime_cache ;;
+   development,*) ;;
+   *) runtime_cache ;;
+ esac
+fi
 printf 'Private REVIEW runtime ready\n'
 exec /bin/bash -s
 `
@@ -51,6 +63,17 @@ func (r *reviewCopy) commandWithDatabase(ctx context.Context, source, target, sc
 }
 
 func (r *reviewCopy) reviewRunnerCommand(ctx context.Context, source, target, script string, lease *testDBLease, requirements string, paths runnerPaths, probe ...bool) (*exec.Cmd, error) {
+	return r.testProcess(ctx, source, target, script, lease, requirements, paths, false, "", probe...)
+}
+
+func (r *reviewCopy) testProcess(ctx context.Context, source, target, script string, lease *testDBLease, requirements string, paths runnerPaths, direct bool, environmentView string, probe ...bool) (*exec.Cmd, error) {
+	network := "--unshare-net"
+	if direct {
+		if !developmentAvailable() || r.testJob == nil || r.testJob.Type != "VALIDATE" || target != "candidate" || lease != nil {
+			return nil, errTestInput
+		}
+		network = "--share-net"
+	}
 	var fsize syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &fsize); err != nil {
 		return nil, fmt.Errorf("read inherited REVIEW file size limit: %w", err)
@@ -59,18 +82,35 @@ func (r *reviewCopy) reviewRunnerCommand(ctx context.Context, source, target, sc
 	const maxFileSize = 1 << 30
 	fileSizeArg := fmt.Sprintf("--fsize=%d:%d", min(fsize.Cur, maxFileSize), min(fsize.Max, maxFileSize))
 	args := []string{"--no-new-privs", "/usr/bin/prlimit", "--core=0", fileSizeArg, "--cpu=2700", "--nofile=4096", "--nproc=2048", "--",
-		paths.bwrap, "--unshare-all", "--unshare-user", "--unshare-net", "--unshare-pid", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+		paths.bwrap, "--unshare-all", "--unshare-user", network, "--unshare-pid", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
 		"--clearenv", "--setenv", "HOME", "/tmp/home", "--setenv", "TMPDIR", "/tmp",
 		"--setenv", "LANG", "C.UTF-8", "--setenv", "npm_config_cache", "/tmp/cache", "--setenv", "npm_config_offline", "true",
 		"--setenv", "REVIEW_REQUIREMENTS", requirements,
 		"--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
 		"--size", "4294967296", "--tmpfs", "/tmp", "--bind", source, "/" + target}
+	if direct {
+		args = append(args, "--setenv", "ROADMAP_VALIDATION_PROFILE", "development")
+		if environmentView != "" {
+			args = append(args, "--ro-bind", filepath.Join(r.root, "environment.sock"), "/tmp/environment.sock",
+				"--setenv", "ROADMAP_TEST_SOCKET", "/tmp/environment.sock", "--setenv", "ROADMAP_TEST_ENVIRONMENT", environmentView)
+		}
+		if !missing("/etc/resolv.conf") {
+			args = append(args, "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf")
+		}
+	}
 	for _, path := range []string{"/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share", "/usr/local/go", "/etc/fonts", "/etc/ssl/openssl.cnf", "/etc/ssl/certs/ca-certificates.crt"} {
 		if !missing(path) {
 			args = append(args, "--ro-bind", path, path)
 		}
 	}
-	args, err := paths.mountTools(args, "/usr/local/go/bin:/usr/bin:/bin")
+	runtimePath := r.runtimePath
+	if runtimePath == "" {
+		runtimePath = "/usr/local/go/bin:/usr/bin:/bin"
+		if slices.Contains(strings.Split(requirements, ","), "postgresql") {
+			runtimePath = "/usr/lib/postgresql/16/bin:" + runtimePath
+		}
+	}
+	args, err := paths.mountTools(args, runtimePath)
 	if err != nil {
 		return nil, err
 	}
@@ -85,8 +125,16 @@ func (r *reviewCopy) reviewRunnerCommand(ctx context.Context, source, target, sc
 	if r.testCache != "" {
 		args = append(args, "--ro-bind", r.testCache, "/cache", "--setenv", "ROADMAP_NPM_FIXTURE", "/cache",
 			"--setenv", "npm_config_ignore_scripts", "true")
-	} else if trustedTestPath(reviewCache, true) {
+	} else if r.emptyNPM {
+		args = append(args, "--setenv", "ROADMAP_EMPTY_NPM_CACHE", "1")
+	} else if !r.profiled && trustedTestPath(reviewCache, true) {
 		args = append(args, "--ro-bind", reviewCache, "/cache", "--setenv", "ROADMAP_NPM_FIXTURE", "/cache")
+	}
+	if r.profiled {
+		if slices.Contains(r.required, "tsc") {
+			args = append(args, "--setenv", "ROADMAP_LOCKED_TSC", "1")
+		}
+		args = append(args, "--setenv", "npm_config_ignore_scripts", "true", "--setenv", "GOPROXY", "off", "--setenv", "GOSUMDB", "off", "--setenv", "GOTOOLCHAIN", "local", "--setenv", "PIP_NO_INDEX", "1", "--setenv", "PIP_ONLY_BINARY", ":all:", "--setenv", "PIP_REQUIRE_HASHES", "1")
 	}
 	for _, fixture := range r.testFixtures {
 		args = append(args, "--ro-bind", fixture[1], fixture[1], "--setenv", fixture[0], fixture[1])
@@ -130,8 +178,13 @@ request_failed() {
 }
 target=${1-candidate}
 requirements=${2-}
-if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [[ ! "$requirements" =~ ^--requires=[a-z]+(,[a-z]+)*$ ]]; } || { [ "$target" != candidate ] && [ "$target" != base ]; }; then
-    echo 'Usage: review-test [candidate|base] [--requires=python,blender,openblas,chromium,npm,go,postgresql]' >&2
+checks=${3-}
+if [[ "$requirements" == --checks=* && "$#" -eq 2 ]]; then checks=$requirements; requirements=; fi
+if [ "$#" -gt 3 ] || { [ -n "$requirements" ] && [[ ! "$requirements" =~ ^--requires=[a-z]+(,[a-z]+)*$ ]]; } ||
+   { [ -n "$checks" ] && { [ "$target" != candidate ] || [ "${0##*/}" != review-test ] || [[ ! "$checks" =~ ^--checks=[a-zA-Z0-9_./,-]+$ ]]; }; } ||
+   { [ "$target" != candidate ] && [ "$target" != base ] &&
+     ! [[ "${0##*/}" == review-test && ( "$target" =~ ^checkpoint-[1-9][0-9]{0,2}$ || ( "$target" =~ ^(AB-[a-f0-9]{60}|form|validate|validate-live|postgres-count)$ && "$#" -eq 1 ) ) ]]; }; then
+    echo 'Usage: review-test [candidate|base|checkpoint-N] [--requires=node,npm,tsc,go,python,postgresql,chromium,blender,openblas] [--checks=ID,...]' >&2
     request_failed invalid_request
 fi
 operation=test
@@ -155,13 +208,13 @@ if [ "$operation" = service ]; then
     printf 'service %s\n' "$target" > pending
 else
     if [ "$operation" = database ]; then target="database $target"; fi
-    { printf '%s%s\n' "$target" "${requirements:+ ${requirements#--requires=}}"; cat; } > pending
+    { printf '%s%s%s\n' "$target" "${requirements:+ ${requirements#--requires=}}" "${checks:+ #${checks#--checks=}}"; cat; } > pending
 fi
 mv pending request
-# Bounded wait: the longest supervisor run (40 min common runner) plus copy
+# Bounded wait: the longest supervisor run (40 min) plus copy
 # and final verification, below the 45 min workspace tool call limit. The
 # job's inactivity limit is suspended while the request runs (M10.70); the
-# total limit still applies. A request the
+# optional total limit still applies. A request the
 # supervisor never accepted is withdrawn atomically so it can never start
 # later; an accepted one is marked abandoned. No verification is reported.
 give_up() {
@@ -199,14 +252,25 @@ func (r *reviewCopy) setup() error {
 	return os.WriteFile(filepath.Join(r.scratch, "review-test"), []byte(reviewClient), 0700)
 }
 
+const reviewOutputBytes = 4 << 20
+
 type reviewOutput struct {
 	strings.Builder
-	diagnostics []reviewDiagnostic
-	namespaces  bool
+	development                  bool
+	environmentView              string
+	diagnostics                  []reviewDiagnostic
+	namespaces                   bool
+	ready                        bool
+	path, stdoutHash, stderrHash string
+	overflow                     bool
 }
 
 func (out *reviewOutput) Write(p []byte) (int, error) {
-	if left := (4 << 20) - out.Len(); left > 0 {
+	left := reviewOutputBytes - out.Len()
+	if len(p) > left {
+		out.overflow = true
+	}
+	if left > 0 {
 		out.Builder.Write(p[:min(left, len(p))])
 	}
 	return len(p), nil
@@ -218,15 +282,12 @@ func (r *reviewCopy) testCopy(ctx context.Context, target string) (_ string, _ m
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
-	source, files := r.source, r.files
-	switch target {
-	case "candidate":
-	case "base":
-		source, files = r.base, r.baseFiles
-	default:
+	files, ok := r.exportTrees()[target]
+	if !ok || !r.validComparison() {
 		return "", nil, errTestInput
 	}
-	if !r.validComparison() {
+	source := filepath.Join(filepath.Dir(r.source), target)
+	if _, checkpoint := r.checkpoints[target]; checkpoint && !verifyReviewTree(source, files, func() bool { return ctx.Err() != nil }) {
 		return "", nil, errTestInput
 	}
 	export, err := os.Open(source)
@@ -321,8 +382,19 @@ func watchReviewTest(source string, additional ...string) (*reviewWatch, error) 
 	return watch, nil
 }
 
+// A silent test must have a wall-clock bound of its own. The client's wait
+// deadline and the runner CPU limit cannot stop a sleeping child.
+func testRunContext(ctx context.Context, developmentReview bool) (context.Context, context.CancelFunc) {
+	limit := 40 * time.Minute
+	if developmentReview {
+		limit = 10 * time.Minute
+	}
+	return context.WithTimeout(ctx, limit)
+}
+
 func (r *reviewCopy) runTest(ctx context.Context, target, requirements, script string, out *reviewOutput, developmentReview bool, openDB ...func(context.Context, string) (*testDBLease, error)) (code int) {
 	var process *os.ProcessState
+	requirements = strings.Join(r.runtimeNames(requirements), ",")
 	add := func(kind, reason string) {
 		out.diagnostics = append(out.diagnostics, reviewDiagnostic{Kind: kind, Reason: reason})
 	}
@@ -330,14 +402,34 @@ func (r *reviewCopy) runTest(ctx context.Context, target, requirements, script s
 		for i := range out.diagnostics {
 			d := &out.diagnostics[i]
 			d.Source, d.Exit = target, code
+			if _, ok := r.checkpoints[target]; ok {
+				// Keep the existing diagnostic wire enum. Qualify the path
+				// with the exact export role, never attribute it to candidate.
+				d.Source = "exports"
+				d.Path = safeReviewPath(filepath.Join(target, d.Path))
+				if d.Path == "" {
+					d.Path = target
+				}
+			}
 			d.setProcessStatus(process)
 			r.recordDiagnostic(*d)
+		}
+	}()
+	if !r.resourcesIntact(ctx) {
+		add("infrastructure", "runner_resource_changed")
+		return 125
+	}
+	defer func() {
+		if !r.resourcesIntact(ctx) {
+			add("infrastructure", "runner_resource_changed")
+			code = 125
 		}
 	}()
 	if r.testChanged {
 		add("integrity", "prior_integrity_failure")
 		return 125
 	}
+	defer r.limitWatch.begin()()
 	copyCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	source, files, err := r.testCopy(copyCtx, target)
 	copyTimeout := copyCtx.Err() == context.DeadlineExceeded
@@ -378,12 +470,8 @@ func (r *reviewCopy) runTest(ctx context.Context, target, requirements, script s
 		return 125
 	}
 	defer syscall.Close(watch.fd)
-	runCtx := ctx
-	if developmentReview {
-		var stop context.CancelFunc
-		runCtx, stop = context.WithTimeout(ctx, 10*time.Minute)
-		defer stop()
-	}
+	runCtx, stop := testRunContext(ctx, developmentReview)
+	defer stop()
 	var lease *testDBLease
 	if len(openDB) > 0 {
 		started := time.Now()
@@ -401,12 +489,23 @@ func (r *reviewCopy) runTest(ctx context.Context, target, requirements, script s
 			fmt.Fprintf(out, "PostgreSQL test lease exit=%d duration_ms=%d source=%s\n", code, time.Since(started).Milliseconds(), target)
 		}()
 	}
-	cmd, err := r.commandWithDatabase(runCtx, source, target, script, lease, requirements)
+	paths, err := installedRunnerPaths()
 	if err != nil {
 		add("infrastructure", runnerProblemReason(err))
 		return 125
 	}
-	cmd.Stdout, cmd.Stderr = out, out
+	cmd, err := r.testProcess(runCtx, source, target, script, lease, requirements, paths, out.development, out.environmentView)
+	if err != nil {
+		add("infrastructure", runnerProblemReason(err))
+		return 125
+	}
+	for i, arg := range cmd.Args {
+		if arg == "--setenv" && i+2 < len(cmd.Args) && cmd.Args[i+1] == "PATH" {
+			out.path = cmd.Args[i+2]
+		}
+	}
+	var stderr reviewOutput
+	cmd.Stdout, cmd.Stderr = out, &stderr
 	runErr, interrupted := r.runWatchedTest(ctx, watch, cmd, out)
 	process = cmd.ProcessState
 	if interrupted {
@@ -416,17 +515,30 @@ func (r *reviewCopy) runTest(ctx context.Context, target, requirements, script s
 	namespaceOutput, namespaces := strings.CutPrefix(out.String(), reviewNamespaceProof)
 	out.namespaces = namespaces
 	ready := namespaces && strings.HasPrefix(namespaceOutput, reviewTestReady)
+	if ready {
+		out.ready = true
+		out.stdoutHash = regressionHash(strings.TrimPrefix(namespaceOutput, reviewTestReady))
+		out.stderrHash = regressionHash(stderr.String())
+		if out.overflow || stderr.overflow || out.Len()+stderr.Len()+len("\n[REVIEW stderr]\n") > reviewOutputBytes {
+			out.ready = false
+			out.overflow = true
+			add("infrastructure", "output_budget")
+		}
+	}
+	if out.ready && stderr.Len() != 0 {
+		fmt.Fprintf(out, "\n[REVIEW stderr]\n%s", stderr.String())
+	}
 	if !ready {
 		reason := "runner_start"
-		for _, resource := range []string{"temp", "python", "blender", "openblas", "chromium", "npm", "go", "postgresql"} {
-			if namespaces && strings.HasPrefix(namespaceOutput, "Roadmapper runtime preflight: "+resource+"\n") {
+		for _, resource := range []string{"temp", "node", "tsc", "python", "blender", "openblas", "chromium", "npm", "go", "postgresql"} {
+			if namespaces && strings.HasPrefix(stderr.String(), "Roadmapper runtime preflight: "+resource+"\n") {
 				reason = "runtime_" + resource
 				break
 			}
 		}
-		if reviewNamespaceDenied(out.String()) {
+		if reviewNamespaceDenied(stderr.String()) {
 			reason = "namespace_unavailable"
-		} else if output := out.String(); strings.HasPrefix(output, "bwrap:") ||
+		} else if output := stderr.String(); strings.HasPrefix(output, "bwrap:") ||
 			strings.HasPrefix(output, "prlimit: failed to execute") {
 			reason = "runner_bwrap_start"
 		}
@@ -455,7 +567,7 @@ func (r *reviewCopy) runTest(ctx context.Context, target, requirements, script s
 		}
 		return 125
 	}
-	if !ready {
+	if !out.ready {
 		return 125
 	}
 	if process == nil || process.ExitCode() < 0 {
@@ -466,6 +578,22 @@ func (r *reviewCopy) runTest(ctx context.Context, target, requirements, script s
 		add("test", "test_exit")
 	}
 	return process.ExitCode()
+}
+
+func validationBlocked(code int, diagnostics []reviewDiagnostic) bool {
+	return code != 0 && slices.ContainsFunc(diagnostics, func(d reviewDiagnostic) bool {
+		return d.Kind != "test"
+	})
+}
+
+func (r *reviewCopy) resourcesIntact(ctx context.Context) bool {
+	for _, resource := range r.resources {
+		actual, err := testTreeDigest(resource[0], func() bool { return ctx.Err() != nil })
+		if err != nil || actual != resource[1] {
+			return false
+		}
+	}
+	return true
 }
 
 func reviewNamespaceDenied(output string) bool {
@@ -558,6 +686,39 @@ func reviewFilesUnchanged(source string, files map[string]reviewFile, stop func(
 	return reviewFileIssue(source, files, stop) == nil
 }
 
+// A model cannot request host networking. Only the server's authenticated
+// prepare reply for the frozen form and current permission may select it.
+// Refuse mixed profiles, stale agents and unbound or unlinked checks.
+func (r *reviewCopy) validationRoute(checks []string, profile string, tools []string, out *reviewOutput) bool {
+	if r.testJob == nil {
+		return false
+	}
+	order := r.testJob.validationOrder()
+	if order == nil || !order.matchesRoute(checks, profile) {
+		return false
+	}
+	if profile == "" {
+		return true
+	}
+	if !developmentAvailable() || len(tools) != 0 && !(codePackage{TestRuntimes: tools}).validRuntimes() {
+		return false
+	}
+	out.development = true
+	return true
+}
+
+func (d *validationOrder) matchesRoute(checks []string, profile string) bool {
+	if len(checks) == 0 || profile != "" && (profile != "development" || d.Private == nil) {
+		return false
+	}
+	for _, id := range checks {
+		if d.Private != nil && !d.points[id] || d.development[id] != (profile == "development") {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *reviewCopy) serve(ctx context.Context, log func([]byte)) {
 	r.serveReview(ctx, log, nil, nil)
 }
@@ -585,18 +746,22 @@ func (r *reviewCopy) serveReview(ctx context.Context, log func([]byte), service 
 		if os.Rename(path("request"), path("running")) != nil {
 			continue
 		}
-		done := r.limitWatch.begin() // a running bound REVIEW test is activity (M10.70)
 		code := 125
 		target, requirements := "unknown", ""
-		serviceRequest, databaseRequest := false, false
+		serviceRequest, databaseRequest, controlRequest := false, false, false
 		var requestDigest [32]byte
+		var checks []string
+		var validationStamp string
+		requestIssue := "invalid_request"
+		started := time.Now()
 		var out reviewOutput
 		file, err := openCandidateFile(scratch, "running")
 		if err == nil {
 			const scriptLimit = 128 * 1024
-			body, err := io.ReadAll(io.LimitReader(file, int64(scriptLimit+len("database candidate openblas,chromium,blender,python,npm,go,postgresql\n")+1)))
+			body, err := io.ReadAll(io.LimitReader(file, int64(2*scriptLimit+1)))
 			file.Close()
 			role, script, ok := strings.Cut(string(body), "\n")
+			originalRole := role
 			operation := ""
 			for _, prefix := range []string{"database ", "service "} {
 				if after, is := strings.CutPrefix(role, prefix); is {
@@ -604,12 +769,68 @@ func (r *reviewCopy) serveReview(ctx context.Context, log func([]byte), service 
 					break
 				}
 			}
+			role, names, linked := strings.Cut(role, " #")
+			if linked {
+				checks = requestedChecks(names)
+			}
 			role, requested, _ := strings.Cut(role, " ")
-			valid := err == nil && ok && len(script) <= scriptLimit && (role == "base" || role == "candidate") && validTestRequirements(requested)
-			if valid && operation == "" {
+			_, checkpoint := r.checkpoints[role]
+			if len(body) > 2*scriptLimit || len(script) > scriptLimit {
+				requestIssue = "request_budget"
+			}
+			valid := err == nil && ok && requestIssue != "request_budget" &&
+				(!linked || checks != nil && operation == "" && role == "candidate" && strings.TrimSpace(script) != "") && (role == "base" || role == "candidate" || checkpoint && operation == "") && validTestRequirements(requested)
+			if err == nil && ok && requestIssue != "request_budget" && r.drafts != nil && r.drafts.accepts(role) && originalRole == role {
+				target, controlRequest = role, true
+				code = r.draftRequest(ctx, role, script, &out)
+			} else if err == nil && ok && !linked && requestIssue != "request_budget" && operation == "" && requested == "" &&
+				strings.HasPrefix(role, "AB-") && r.regressions != nil {
+				target, controlRequest = role, true
+				code = r.regressions.request(ctx, r, role, script, &out)
+			} else if valid && operation == "" {
 				target, requirements = role, requested
 				requestDigest = sha256.Sum256([]byte(script))
-				code = r.runTest(ctx, target, requirements, script, &out, service != nil)
+				if linked && r.drafts != nil && r.drafts.postgres {
+					var prepared strings.Builder
+					validationStamp, _ = r.validationCall(ctx, map[string]any{"kind": "prepare", "checks": checks}, &prepared)
+					var route struct {
+						Profile     string   `json:"execution_profile"`
+						Environment bool     `json:"project_environment"`
+						Tools       []string `json:"test_runtimes"`
+					}
+					if json.Unmarshal([]byte(prepared.String()), &route) != nil ||
+						!r.validationRoute(checks, route.Profile, route.Tools, &out) {
+						validationStamp = ""
+					}
+					if route.Environment {
+						if !out.development || r.environmentView == "" || r.environment == nil {
+							validationStamp = ""
+						}
+						out.environmentView = r.environmentView
+					}
+					if out.development {
+						requirements = strings.Join(mergeTools(requested, route.Tools), ",")
+					}
+					if !testDigestPattern.MatchString(validationStamp) {
+						fmt.Fprintln(&out, "VALIDATE checks unavailable. Read the current form and use its element IDs.")
+						controlRequest = true
+					}
+				}
+				checkStand := func() bool {
+					if out.environmentView == "" {
+						return true
+					}
+					if reason := r.environment.check("prepare", r.observed); reason != "" {
+						fmt.Fprintln(&out, "Test environment ·", reason)
+						controlRequest, code = true, 125
+						return false
+					}
+					return true
+				}
+				if !controlRequest && checkStand() {
+					code = r.runTest(ctx, target, requirements, script, &out, service != nil)
+					checkStand()
+				}
 			} else if valid && database != nil && operation == "database" {
 				databaseRequest = true
 				target, requirements = role, requested
@@ -628,13 +849,12 @@ func (r *reviewCopy) serveReview(ctx context.Context, log func([]byte), service 
 			}
 		}
 		if target == "unknown" {
-			diagnostic := reviewDiagnostic{Source: "request", Kind: "infrastructure", Reason: "invalid_request", Exit: 125}
+			diagnostic := reviewDiagnostic{Source: "request", Kind: "infrastructure", Reason: requestIssue, Exit: 125}
 			out.diagnostics = append(out.diagnostics, diagnostic)
 			r.recordDiagnostic(diagnostic)
 		}
-		done()
 		verified := out.namespaces
-		if !verified && !serviceRequest && code != 124 {
+		if !verified && !serviceRequest && !controlRequest && code != 124 {
 			code = 125
 		}
 		var reply strings.Builder
@@ -647,13 +867,38 @@ func (r *reviewCopy) serveReview(ctx context.Context, log func([]byte), service 
 			reply.Write(diagnostic.line())
 		}
 		reply.WriteString(body)
+		if !databaseRequest && !serviceRequest && !controlRequest && target == "candidate" && checks != nil {
+			var record strings.Builder
+			attempt := r.recordAttempt(checks, fmt.Sprintf("%x", requestDigest), requirements, started, code, &out, &record)
+			if validationStamp != "" && validationBlocked(code, out.diagnostics) {
+				// Process exit codes alone (including 124/125) are not an
+				// infrastructure diagnosis. Only forward supervisor failures.
+				r.validationCall(ctx, map[string]any{"kind": "blocked", "checks": checks, "stamp": validationStamp}, io.Discard)
+			}
+			if validationStamp != "" && code == 0 {
+				operation := map[string]any{"kind": "record", "stamp": validationStamp, "attempt": attempt}
+				if _, status := r.validationCall(ctx, operation, io.Discard); status != 0 || attempt == nil {
+					code = 125
+					record.Reset()
+					fmt.Fprintln(&reply, "VALIDATE proof unavailable or inputs changed. Read the form and rerun.")
+				}
+			}
+			reply.WriteString(record.String())
+		}
+		if out.overflow {
+			reply.WriteString("\n[REVIEW output exceeds 4194304 byte budget]\n")
+		}
 		outputDigest := sha256.Sum256([]byte(reply.String()))
+		if r.evidence != nil && verified && out.ready && !serviceRequest && !databaseRequest && !r.testChanged && target == "candidate" &&
+			!slices.ContainsFunc(out.diagnostics, func(d reviewDiagnostic) bool { return d.Reason != "test_exit" }) {
+			r.evidence(fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%s/%s/%x/%x/%d", r.observed, r.comparisonHash, requestDigest, outputDigest, code))), code)
+		}
 		if databaseRequest {
 			r.recordAdministrativeExit(code)
 			log(fmt.Appendf(nil, "REVIEW administrative PostgreSQL exit=%d source=%s request_sha256=%x output_sha256=%x requires=%q\n", code, target, requestDigest, outputDigest, requirements))
 		} else if serviceRequest {
 			log(fmt.Appendf(nil, "REVIEW separate service exit=%d source=%s output_sha256=%x captured=%d bytes\n", code, target, outputDigest, out.Len()))
-		} else {
+		} else if !controlRequest {
 			log(fmt.Appendf(nil, "REVIEW private test namespaces=%t exit=%d source=%s request_sha256=%x output_sha256=%x captured=%d bytes requires=%q\n", verified, code, target, requestDigest, outputDigest, out.Len(), requirements))
 		}
 		// Publish by rename from the inaccessible parent. Never follow a response

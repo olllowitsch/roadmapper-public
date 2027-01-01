@@ -1,4 +1,5 @@
 import { requireNoPrivateBatch } from './provisional-development.js';
+import { requireOperatorActor, type OperatorActor } from './operator-actor.js';
 import type { Client } from 'pg';
 import { requireIdleDevelopment, requireNoAcceptance } from './acceptance.js';
 import { ProjectError, requireWritableProject, validateId, withLockedProject } from './projects.js';
@@ -45,6 +46,7 @@ export async function requireOldestUnpublished(client: Client, project: string, 
 }
 
 type Acceptance = {
+  operation_id: string | null;
   status: string;
   label: string;
   revision_number: number;
@@ -73,7 +75,7 @@ function consolidatedHead(scope: Acceptance[], previous: string | undefined): st
   return head;
 }
 
-async function startRelease(client: Client, project: string, version: string): Promise<ProductRelease> {
+async function prepareRelease(client: Client, project: string, version: string) {
   await requireNoPrivateBatch(client, project);
   await requireNoAcceptance(client, project);
   await requireIdleDevelopment(client, project);
@@ -96,14 +98,16 @@ async function startRelease(client: Client, project: string, version: string): P
 
   const { rows: scope } = await client.query<Acceptance>(
     `SELECT cv.status, 'M' || m.number || '.' || c.number || ' ' || c.title AS label,
-       r.revision_number, r.expected_result, a.base_commit, a.target_commit
+       r.revision_number, r.expected_result, g.id AS operation_id, a.base_commit, a.target_commit
      FROM public.checkpoint_versions cv
      JOIN public.checkpoints c ON c.id = cv.checkpoint_id
      JOIN public.milestones m ON m.id = c.milestone_id AND m.project_id = $1
      LEFT JOIN LATERAL (
        SELECT * FROM public.checkpoint_revisions WHERE checkpoint_version_id = cv.id ORDER BY revision_number DESC LIMIT 1
      ) r ON true
-     LEFT JOIN public.git_operations g ON g.revision_id = r.id AND g.project_id = $1 AND g.status = 'succeeded'
+     LEFT JOIN public.milestone_runs mr ON mr.milestone_id=m.id AND mr.version_id=cv.project_version_id
+       AND mr.stage='accepted' AND mr.plan->'checkpoints' @> jsonb_build_array(jsonb_build_object('revision',r.id))
+     LEFT JOIN public.git_operations g ON (g.id=mr.operation_id OR (mr.id IS NULL AND g.revision_id=r.id)) AND g.project_id = $1 AND g.status = 'succeeded'
        AND g.workspace_id = $3 AND g.agent_id = $4 AND g.workspace_directory = $5
        AND g.repository_path = $6 AND g.main_branch = $7
      LEFT JOIN public.checkpoint_acceptances a ON a.git_operation_id = g.id AND a.state = 'completed' AND a.base_commit = g.base_commit
@@ -120,11 +124,35 @@ async function startRelease(client: Client, project: string, version: string): P
   if (previous && !previous.target_commit) {
     throw new ProjectError(409, 'The previous published version has no recorded Git target.');
   }
-  const head = consolidatedHead(scope, previous?.target_commit ?? undefined);
+  // Each shared operation contributes one edge to Git history. Notes retain each checkpoint.
+  const operations = new Map(scope.map(item=>[item.operation_id,item]));
+  const head = consolidatedHead([...operations.values()], previous?.target_commit ?? undefined);
   const slug = product.version.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 100) || 'version';
   const tag = `release/${product.sequence_number}-${slug}`;
   const notes = scope.map(checkpoint =>
     `### ${checkpoint.label} (revision ${checkpoint.revision_number})\n\n${checkpoint.expected_result.trim()}`).join('\n\n') + '\n';
+  return { workspace, head, tag, notes };
+}
+
+export function previewProductRelease(project:string, version:string) {
+  validateId(project,'project');
+  validateId(version,'product version');
+  return withLockedProject(project,async (client,state)=>{
+    requireWritableProject(state);
+    const pending = await readPendingRelease(client,project);
+    if (pending) {
+      if (pending.project_version_id!==version || pending.state!=='blocked')
+        throw new ProjectError(409,'Resolve the pending release operation first.');
+      return pending;
+    }
+    const {head,tag,notes} = await prepareRelease(client,project,version);
+    return {project_version_id:version,target_commit:head,git_tag:tag,release_notes:notes};
+  });
+}
+
+async function startRelease(client: Client, project: string, version: string, expected?:string): Promise<ProductRelease> {
+  const {workspace,head,tag,notes} = await prepareRelease(client,project,version);
+  if (expected && head!==expected) throw new ProjectError(409,'The release target changed. Preview the version again.');
   const { rows: [release] } = await client.query<ProductRelease>(
     `INSERT INTO public.product_releases
        (project_id, project_version_id, workspace_id, agent_id, workspace_directory, repository_path,
@@ -135,7 +163,8 @@ async function startRelease(client: Client, project: string, version: string): P
   return release;
 }
 
-export function requestProductRelease(project: string, version: string, attempt?: number): Promise<ProductRelease> {
+export function requestProductRelease(project: string, version: string, attempt?: number,
+  approval?:{session:OperatorActor; target_commit:string}): Promise<ProductRelease> {
   validateId(project, 'project');
   validateId(version, 'product version');
   return withLockedProject(project, async (client, state) => {
@@ -146,9 +175,14 @@ export function requestProductRelease(project: string, version: string, attempt?
     if (!product) throw new ProjectError(404, 'Product version not found.');
     const { rows: [existing] } = await client.query<ProductRelease>(
       `SELECT ${columns} FROM public.product_releases WHERE project_version_id = $1`, [version]);
+    if (approval) {
+      await requireOperatorActor(client, approval.session);
+      if (existing && (existing.target_commit!==approval.target_commit || existing.state!=='blocked' || existing.attempt!==attempt))
+        throw new ProjectError(409,'The release changed. Preview the version again.');
+    }
     if (existing?.state === 'published' || (existing && attempt === undefined)) return existing;
     if (product.released_at) throw new ProjectError(409, 'This product version is already published.');
-    if (attempt === undefined) return startRelease(client, project, version);
+    if (attempt === undefined) return startRelease(client, project, version, approval?.target_commit);
     const { rows: [release] } = await client.query<ProductRelease>(
       `UPDATE public.product_releases SET state = 'queued', attempt = attempt + 1, detail = NULL
        WHERE project_version_id = $1 AND state = 'blocked' AND attempt = $2 AND attempt < 2147483647

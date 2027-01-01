@@ -5,6 +5,7 @@ export function mountQuota() {
   const selector = document.querySelector<HTMLSelectElement>('#quota-source')!;
   const label = document.querySelector<HTMLElement>('#quota-value')!;
   let selected = readPreference('quota-source');
+  let draft: string | undefined;
   let sources: QuotaSource[] = [];
   let unavailable = false;
   let serverClockOffset = 0;
@@ -12,7 +13,7 @@ export function mountQuota() {
   const date = (milliseconds: number) => new Date(milliseconds).toLocaleString();
 
   function render() {
-    const source = sources.find(s => s.id === selector.value);
+    const source = sources.find(s => s.id === (selected ?? (sources.length === 1 ? sources[0].id : '')));
     const checked = source?.queried_at ? Date.parse(source.queried_at) : null;
     const week = source?.windows.filter(w => w.minutes === 10080) ?? [];
     const reset = week.length === 1 && week[0].resets_at ? week[0].resets_at * 1000 : null;
@@ -35,9 +36,7 @@ export function mountQuota() {
   }
 
   selector.addEventListener('change', () => {
-    selected = selector.value;
-    writePreference('quota-source', selected);
-    render();
+    draft = selector.value;
   });
   async function refresh() {
     try {
@@ -52,11 +51,24 @@ export function mountQuota() {
       const serverTime = Date.parse(response.headers.get('Date') ?? '');
       serverClockOffset = Number.isFinite(serverTime) ? serverTime - Date.now() : 0;
       sources = next;
-      selector.value = selected ?? (sources.length === 1 ? sources[0].id : '');
+      selector.value = draft ?? selected ?? (sources.length === 1 ? sources[0].id : '');
       unavailable = false;
     } catch { unavailable = true; }
     render();
     window.setTimeout(refresh, 15_000);
   }
   void refresh();
+  return {
+    dirty: () => draft !== undefined,
+    save() {
+      if (draft !== undefined) writePreference('quota-source', selected = draft);
+      draft = undefined;
+      render();
+    },
+    cancel() {
+      draft = undefined;
+      selector.value = selected ?? (sources.length === 1 ? sources[0].id : '');
+      render();
+    },
+  };
 }

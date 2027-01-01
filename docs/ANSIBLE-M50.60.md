@@ -1,44 +1,32 @@
 # Roadmapper aus einem freigegebenen GitHub Release installieren
 
-Diese Anleitung setzt ein vom Betreiber freigegebenes öffentliches Release voraus. Das Release `v3.0.0` verwendet Schema 061.
+Diese Anleitung setzt das freigegebene Release `v4.0.0` für `olllowitsch/roadmapper-public` voraus. Das Setup ist ausschließlich für eine Neuinstallation vorgesehen. Der Controller benötigt freie Zielpfade, Dienstkonten, Datenbank, Rollen und Ports. Bei einer vorhandenen Installation oder Reservierung abbrechen, auch wenn sie dieselbe Version hat. Keine Daten oder Sperren löschen.
 
-**Vor einer zusätzlichen Agent-Registrierung** zuerst den gesamten Controller-Updateplan prüfen. Bereits eine weitere Registrierung sperrt spätere Controller-Wechsel, auch deaktiviert. Die Installation richtet einen lokalen Agent ein. Damit sind die folgenden Prüfungen ohne weitere Registrierung möglich.
+## Einsatzbereiche
 
-## Installations-, Update- und Recovery-Matrix
-
-| Weg | Unterstützter Ausgangsstand | Prüfung |
+| Weg | Voraussetzungen | Prüfung |
 | --- | --- | --- |
-| Setup | Frischer Ubuntu-26.04-amd64-Host mit vorbereitetem Ziel oder ausdrücklich freigegebener dedizierter Paketinstallation | Schema 001–061 aus dem geprüften Installationspayload. Ein erneuter Lauf mit derselben Auswahl prüft die Historie und verwendet DB, Anmeldung und Agent-Identität weiter. |
-| Controller-Update | Vom Installer verwalteter interner V3-Stand `1.0.0-m90.40.r1.agent-management.rc1` **mit vollständigem Schema 061** und gültigem Payload-Hash | Identische Namen und Inhalte der Migrationen und identische DB-Historie. Wartung, Backup und Linkwechsel ohne Schemamigration. Identisches Zielpayload ist wiederholbar. |
-| Backup/Restore | Verwaltetes internes V3 oder `3.0.0`, jeweils Schema 061 | Vollständiges Backup auf separatem Zielcluster wiederherstellen und separat bestätigen. Externe Agent-Registrierungen bleiben im Backup und werden am Restore-Ziel deaktiviert. |
-| Rollback | Aktives V3-Update und lokal vorhandener, byteidentischer interner V3-Ausgangspayload | Gleiche Migrationen und DB-Historie, private Sicherung und erneuter Dienstnachweis vor Abschluss. |
-| Externer Agent | Eigenes geprüftes `3.0.0`-Archiv und autorisierte Registrierung | Agent-Installation, Update und Resume verwenden UUID, Freigabe und Archivdigest. Der Agent führt keine DB-Migration aus. |
-
-V2, ältere rc1-Datenbanken, fremde Installationen, abweichende Historien und
-Ersatzpayloads derselben öffentlichen Version sind vom V3-Controller-Update
-ausgeschlossen. Ein manuell gestagter interner Controller ohne Ansible-Reservierung
-und Payload-Bindung folgt dem internen Aktivierungsverfahren. Historische
-`setup.sh`-, `update.sh`- und alte Backup-Verfahren gelten nur für ihre
-damaligen Installationen. Die Host-Erprobung folgt in M30.30. Ubuntu 24.04
-bleibt für die V3-Freigabe vertagt.
+| [Setup](#setup) | Freies Ziel mit vorbereitetem Hostprofil oder freigegebener dedizierter Paketinstallation | Die leere Datenbank wird gesichert und mit den SQL-Dateien 001–076 initialisiert. Nach dem einmaligen Setup Schema 076 und den authentifizierten Heartbeat prüfen. |
+| [Backup und Restore](#backup-und-wiederherstellung) | Verwaltete 4.0.0 mit Schema 076, `dedicated/nginx_private` oder `shared/nginx_existing` | Vollsicherung auf einem separaten, isolierten Zielcluster wiederherstellen und die Aktivierung gesondert bestätigen. Externe Agent-Registrierungen werden am Ziel deaktiviert. |
+| [Externer Agent](#optionaler-externer-agent) | Eigenes geprüftes Archiv von 4.0.0 und autorisierte Registrierung | Neuinstallation für genau eine UUID. Eine abgebrochene Ersteinrichtung nur mit derselben Auswahl fortsetzen. |
 
 ## Voraussetzungen
 
-* Ubuntu Server 26.04 LTS auf amd64 mit systemd, synchronisierter Uhr, gültigem CA-Trust, System-Python 3.14, python3-venv, curl, ca-certificates, openssl, tar, gzip, util-linux und APT. Root-Sitzung mit eigenem Home und vertrauenswürdigem PATH verwenden. Freien Platz für Downloads, Entpacken, virtuelle Umgebung, beide Releases und Sicherungen einplanen.
+* Ubuntu Server 26.04 LTS auf amd64 mit systemd, synchronisierter Uhr, gültigem CA-Trust, System-Python 3.14, python3-venv, curl, ca-certificates, openssl, tar, gzip, util-linux und APT. Root-Sitzung mit eigenem Home und vertrauenswürdigem PATH verwenden. Freien Platz für Downloads, Entpacken, virtuelle Umgebung, das installierte Release und Sicherungen einplanen.
 * Git (Ubuntu-Paket `git`) wird für Git-Workspaces und deren Sicherung benötigt. Auf Shared und bei deaktivierter Paketinstallation vor Setup bereitstellen. Auf Dedicated berücksichtigt der Paketplan fehlendes Git bei ausdrücklich erlaubter Paketinstallation. Auf externen Agent-Hosts mit Git-Workspaces Git separat bereitstellen.
 * Ausgehendes HTTPS zu GitHub und seinen Release-Weiterleitungszielen. Nur für Paketinstallationen zusätzlich Ubuntu-Paketquellen. Alle Ansible-Wheels, Node 24, Produktionsmodule und Go-Binaries kommen im jeweiligen Archiv mit. Der Zielhost braucht weder Entwicklungsserver noch Git-Checkout, SCP, npm, Go, Compiler oder PyPI.
-* Dediziert mit privatem Nginx den passenden PG-Cluster vorsehen (PostgreSQL 18). Nur hier darf `install_packages: true` fehlende Ubuntu-Pakete und einen neuen Defaultcluster auf Port 5432 einrichten. Paketindizes davor prüfen. Shared benötigt einen laufenden PG16- oder PG18-Cluster über lokalen Unix-Socket mit Peer-Zugang sowie laufenden Ubuntu-Nginx mit sites-enabled und eigenem freien TLS-Port. Keine fremden DBs, Rollen oder Sites übernehmen. Das Profil mit extern verwaltetem Proxy liegt außerhalb dieses Updatepfads.
+* Dediziert mit privatem Nginx den passenden PG-Cluster vorsehen (PostgreSQL 18). Nur auf einem dedizierten Ziel darf `install_packages: true` fehlende Ubuntu-Pakete und einen neuen Defaultcluster auf Port 5432 einrichten. Ein bereits installierter PostgreSQL-Server muss vor dem Setup erreichbar sein. Paketindizes davor prüfen. Shared benötigt einen laufenden PG16- oder PG18-Cluster über lokalen Unix-Socket mit Peer-Zugang sowie laufenden Ubuntu-Nginx mit sites-enabled und eigenem freien TLS-Port. Keine fremden DBs, Rollen oder Sites übernehmen. Weitere [Installationsprofile](ANSIBLE-M50.20.md) benötigen ein eigenes Sicherungs- und Wiederherstellungskonzept.
 * DNS, lokale IPv4-Adresse, freien Web-Port und HTTPS-Origin festlegen. Zertifikatskette mit passendem SAN und passwortfreiem Schlüssel unter root-kontrollierten Pfaden wie /etc/roadmapper-install-tls bereitstellen. Schlüssel 0600, keine Schreibrechte für Gruppe oder andere. Private CA bei Browser und Agent vertrauen. Für den privaten Proxy keine Pfade unter /root, /home oder /tmp verwenden.
 
 ## Vertrauenskette und Bootstrap
 
-Repository, exakten Tag und **SHA-256 von roadmapper.py über einen unabhängigen, authentisierten Kanal** beziehen. Keine Prüfsumme allein aus demselben Download übernehmen. In einer privaten Root-Shell die drei Platzhalter ersetzen. Für jedes neue Zielrelease diesen Block erneut ausführen. Bei Fehler abbrechen.
+Repository, exakten Tag und **SHA-256 von roadmapper.py über einen unabhängigen, authentisierten Kanal** beziehen. Keine Prüfsumme allein aus demselben Download übernehmen. In einer privaten Root-Shell den freigegebenen Pin einsetzen. Bei Fehler abbrechen.
 
 ```bash
 set -eu
 umask 077
-repo='OWNER/REPOSITORY'
-tag='v3.0.0'
+repo='olllowitsch/roadmapper-public'
+tag='v4.0.0'
 pin='UNABHAENGIG_BESTAETIGTE_64_HEXZEICHEN'
 dir=$(mktemp -d /root/roadmapper-release.XXXXXXXX)
 cd "$dir"
@@ -49,11 +37,11 @@ rm_release() { python3 -I "$dir/roadmapper.py" --repo "$repo" --tag "$tag" "$@";
 rm_release bootstrap
 ```
 
-Der geprüfte Launcher bindet Tag und vier Archivhashes. SHA256SUMS listet dieselben Dateien sowie den Launcher zur Gegenprüfung. Jede Aktion prüft den benötigten Download unter ~/.roadmapper-releases erneut, entpackt frisch und prüft das innere Verzeichnis gegen SHA256SUMS. Bootstrap und Recovery nennen den neuen Pfad und die eigene Ansible-Umgebung. Alte Extraktionen werden nie für die Ausführung wiederverwendet. Bei Hashfehler abbrechen, Quelle prüfen und den betroffenen Cache-Eintrag nach Klärung separat sichern und aus dem Cache nehmen.
+Der geprüfte Launcher bindet Repository, Tag und drei Archivhashes. SHA256SUMS listet dieselben Dateien sowie den Launcher zur Gegenprüfung. Jede Aktion prüft den benötigten Download unter ~/.roadmapper-releases erneut, entpackt frisch und prüft das innere Verzeichnis gegen SHA256SUMS. Bootstrap und Recovery nennen den neuen Pfad und die eigene Ansible-Umgebung. Alte Extraktionen werden nie für die Ausführung wiederverwendet. Bei Hashfehler abbrechen, Quelle prüfen und den betroffenen Cache-Eintrag nach Klärung separat sichern und aus dem Cache nehmen.
 
 ## Setup
 
-Im ausgegebenen Installationsverzeichnis stehen INSTALL.md und ansible/operator.example.yml. Die Vorlage außerhalb des Downloads als /root/operator.yml speichern. Für diesen Weg nur die Konfiguration aus INSTALL.md verwenden. Bootstrap und Start erfolgen über den Launcher. Beispiel für Dedicated mit vorbereiteten Paketen, private CA bei öffentlichem Trust weglassen.
+Im ausgegebenen Installationsverzeichnis stehen INSTALL.md und ansible/operator.example.yml. Die Vorlage außerhalb des Downloads als /root/operator.yml speichern. Das Profil und die Pfade gemäß INSTALL.md an das freigegebene Ziel anpassen. Bootstrap und Start erfolgen über den Launcher. Beispiel für Dedicated mit vorbereiteten Paketen, private CA bei öffentlichem Trust weglassen.
 
 ```yaml
 host_mode: dedicated
@@ -77,41 +65,27 @@ Für Shared `host_mode: shared`, `tls.mode: nginx_existing` und `install_package
 ```bash
 rm_release setup --operator /root/operator.yml
 rm_release setup --operator /root/operator.yml --apply
-rm_release setup --operator /root/operator.yml --apply
 ```
 
-Ohne `--apply` erfolgt die Prüfung. Apply wiederholt sie vor dem Eingriff. Paketplanung, echte Dienst- und DB-Prüfungen erfolgen teilweise erst im Installationslauf. Danach Passwortdatei sicher entfernen und password_file für weitere Läufe weglassen. Mit unveränderter Auswahl und Konfiguration sind keine erneute Provisionierung und kein Dienstwechsel zu erwarten. Über die konfigurierte HTTPS-Origin anmelden, Version und Build, aktuelle lokale Heartbeats und in einem separaten Testprojekt einen Shell-HELPER mit `printf 'installation-ok\n'` prüfen. Ausgabe und Exitcode 0 kontrollieren.
+Ohne `--apply` erfolgt die Vorprüfung. Die zweite Zeile nur nach erfolgreicher Prüfung und eigener Freigabe ausführen. Der Launcher prüft die Auswahl erneut. Paketplanung, Dienst- und DB-Prüfungen erfolgen teilweise erst im Installationslauf. Danach die Passwortdatei sicher entfernen. Über die konfigurierte HTTPS-Origin anmelden, Version 4.0.0, Build, Schema 076 und aktuelle lokale Heartbeats kontrollieren. In einem separaten Testprojekt einen Shell-HELPER mit `printf 'installation-ok\n'` ausführen und Ausgabe sowie Exitcode 0 kontrollieren. Scheitert die Installation nach Reservierung, den Stand zur [Fehleranalyse](ANSIBLE-M50.20.md#abgebrochene-installation) erhalten.
 
-## Backup und Update
+## Backup und Wiederherstellung
 
-Der V3-Updatepfad verwendet die verwalteten Units der oben genannten Ausgangsinstallation. Clients vor der Wartung schließen. Beim privaten nginx trennt der Helper offene HTTP- und SSE-Verbindungen per SIGTERM, bevor der Webdienst stoppt. Die temporäre Startsperre begrenzt diesen Proxy-Stopp auf 15 Sekunden ohne SIGKILL. Die Prüfung benötigt cgroup v2. Bei fehlgeschlagenem Stopp keine Sicherung oder Umschaltung erzwingen. Wiederanlauf, HTTPS, Heartbeat und ein eventuell verbliebenes /etc/roadmapper/update-pending.json prüfen. Den Marker niemals manuell umgehen. Shared-Nginx läuft weiter.
-
-**Jede zusätzliche Registrierung, auch deaktiviert, sperrt den Controller-Wechsel.** Nicht durch Löschen oder direkte DB-Eingriffe umgehen. Bei bestehender Sperre den Wechsel zurückstellen. Alle Jobs, Git- und Freigabevorgänge abschließen und Berichte bestätigen lassen. Im Wartungsfenster vor jedem Wechsel die Datenbank und Installation sichern.
+Alle Jobs, Git- und Freigabevorgänge sowie Milestone-Läufe vor der Sicherung abschließen. Für das Wartungsfenster neue Aufträge und Schreibzugriffe aussetzen und Clients schließen. In der vorbereiteten Root-Shell zunächst die Werkzeuge aus dem geprüften Recovery-Paket entpacken.
 
 ```bash
 rm_release recovery
 ```
 
-Für ein Backup der unterstützten Schema-061-Installationen den geprüften V3-Launcher verwenden. Der Recovery-Aufruf ändert das installierte Release nicht. Das autorisierte Ziel muss dauerhaft, kanonisch und root-eigen (0700) sein, mit root-kontrollierten Eltern und ohne Überschneidung mit den Quellbäumen. Lokale Backups auf demselben Dateisystem sind ohne Rückfrage zulässig, auch automatisiert. Bei Verlust dieses Dateisystems können auch lokale Sicherungen verloren gehen. Die Warnung auf stderr blockiert den Lauf nicht. Eine unabhängige Kopie wird empfohlen. Ein anderer Mount oder Netzspeicher garantiert keine physische Trennung. Bei vorgesehenem Fremdmedium vor jedem Lauf dessen Einbindung prüfen. Die separate Retention verlangt weiterhin ein vom Root-Dateisystem verschiedenes dauerhaftes Dateisystem.
+Der Aufruf gibt den Pfad zum Recovery-Verzeichnis aus und lässt die Installation unverändert. Dort die [Recovery-Anleitung](ANSIBLE-M50.50.md) lesen. Für die Vollsicherung eine dauerhafte, root-eigene Ablage mit Modus 0700 und genügend Platz vorbereiten. Eine unabhängige geschützte Kopie außerhalb des Quelldateisystems einplanen. Den Mount des vorgesehenen Mediums vor jedem Lauf prüfen.
 
-Im frisch ausgegebenen Recovery-Verzeichnis docs/ANSIBLE-M50.50.md lesen. Auf einem vorbereiteten privaten Backupziel mit genügend Platz dort `bash ansible/recovery-local.sh backup /mnt/roadmapper-backups --tls-scope owned` ausführen. Bei externer PKI `--tls-scope external` wählen und die PKI separat sichern. Sicherung samt ausgegebener SHA-256 unabhängig prüfen und geschützt getrennt verwahren. Für Restore und Rollback gelten die separaten Bestätigungen und Kompatibilitätsgrenzen der Recovery-Anleitung. Ein älteres Update-Archiv ist kein allgemeines Rollbackziel.
-
-Für das **Zielrelease** den Vertrauensblock mit neuem Tag und neuem Pin ausführen. Als Quelle den installierten Payload-Hash verwenden, nicht die äußere Archivprüfsumme. Den Wert mit der Installationsreservierung in /etc/roadmapper/install.json abgleichen.
-
-```bash
-source_hash=$(readlink /opt/roadmapper/current)
-rm_release update --source "$source_hash"
-rm_release update --source "$source_hash" --apply
-rm_release update --source "$source_hash" --apply
-```
-
-Erwartet werden Ready, Verified und Already verified. Im Browser Build, Agent, HELPER, Projekt, Workspace und bestehende Jobs prüfen. Der Updateweg erstellt vor Umschaltung zusätzlich einen DB-Dump. Bei Abbruch Journal und Sicherungen erhalten. Keine Pending-Marken entfernen. Die Wiederholung desselben Update-Payloads ist zulässig. Ein anderer Payload derselben Version und Downgrades werden abgewiesen.
+Im Recovery-Verzeichnis bei eigenen TLS-Dateien `bash ansible/recovery-local.sh backup /mnt/roadmapper-backups --tls-scope owned` ausführen. Bei externer PKI `--tls-scope external` wählen und die PKI separat sichern. Sicherung samt ausgegebener SHA-256 unabhängig prüfen und geschützt getrennt verwahren. Für die Wiederherstellungsprobe einen separaten, isolierten Host mit eigenem Cluster verwenden. Erst nach unabhängiger Prüfung der Quellsperre die Aktivierung am Ziel ausdrücklich bestätigen.
 
 ## Optionaler externer Agent
 
-Für den Tag `v3.0.0` lädt der Launcher `roadmapper-agent-ansible-3.0.0-linux-amd64.tar.gz`. Die Version im Dateinamen steht stets ohne führendes `v`. Dieses Bundle enthält Playbook, Wheels und das innere Paket `roadmapper-external-agent-<version>-linux-amd64.tar.gz`. Der separate WebUI-Download `roadmapper-agent-<version>-linux-amd64.tar.gz` enthält den Shell-Installer. Die drei Archive sind nicht austauschbar.
+Der Launcher setzt auch auf dem Agent-Ziel Ubuntu 26.04 amd64 voraus. Für den Tag `v4.0.0` lädt der Launcher `roadmapper-agent-ansible-4.0.0-linux-amd64.tar.gz`. Die Version im Dateinamen steht stets ohne führendes `v`. Dieses Bundle enthält Playbook, Wheels und das innere Paket `roadmapper-external-agent-<version>-linux-amd64.tar.gz`. Der separate WebUI-Download `roadmapper-agent-<version>-linux-amd64.tar.gz` enthält den Shell-Installer. Die drei Archive sind nicht austauschbar.
 
-**Vor Agents → New agent die Updatesperre beachten.** Diese Entscheidung blockiert weitere Controller-Updates auch nach Deaktivierung. Nur nach bewusster Entscheidung registrieren. Auf dem Agent-Ziel ebenfalls den Vertrauensblock ausführen. Die root-private Datei /root/registration.private enthält genau drei Zeilen mit HTTPS-Origin, UUID und Token. Eine getrennte /root/agent.json enthält nur die Auswahl, zum Beispiel
+Unter **Agents → New agent** eine eigene Registrierung für das freie Ziel anlegen. Auf dem Agent-Ziel ebenfalls den Vertrauensblock ausführen. Die root-private Datei /root/registration.private enthält genau drei Zeilen mit HTTPS-Origin, UUID und Token. Eine getrennte /root/agent.json enthält nur die Auswahl, zum Beispiel
 
 ```json
 {
@@ -124,7 +98,14 @@ Für den Tag `v3.0.0` lädt der Launcher `roadmapper-agent-ansible-3.0.0-linux-a
 }
 ```
 
-UUID ersetzen, CA bei Systemvertrauen weglassen. Nur im bestätigten exklusiven Wartungsfenster ohne offene Jobs und ohne zweite Instanz derselben UUID fortfahren. `rm_release agent --agent /root/agent.json` prüfen, dann mit zusätzlichem `--apply` ausführen. Für Agent-Updates nach neuem Vertrauensblock nur agent_action mit Wert update, agent_id und agent_maintenance_confirmed angeben. Bei unterbrochenem Wechsel mit identischer Auswahl und Aktion resume fortsetzen. Neuen bestätigten Pull, PID und UUID prüfen. Codex erfordert separat CLI, Anmeldung und Sandbox-Prüfung.
+Die UUID ersetzen und bei Systemvertrauen `agent_ca_file` weglassen. Nur im bestätigten exklusiven Wartungsfenster ohne offene Jobs und ohne zweite Instanz derselben UUID fortfahren. Nach erfolgreicher Prüfung mit der zweiten Zeile installieren.
+
+```bash
+rm_release agent --agent /root/agent.json
+rm_release agent --agent /root/agent.json --apply
+```
+
+Den neuen bestätigten Pull, die PID, UUID und Version 4.0.0 prüfen. Nur bei einer unterbrochenen Ersteinrichtung mit passendem Journal in der JSON-Datei `agent_action` auf `resume` setzen und ausschließlich `agent_id` sowie `agent_maintenance_confirmed` beibehalten. Beide Aufrufe mit demselben geprüften Archiv wiederholen. Die [Agent-Anleitung](ANSIBLE-M50.40.md) beschreibt die Voraussetzungen, die [Toolchain-Anleitung](AGENT-TOOLCHAIN.md) die CLI, Anmeldung und Sandbox-Prüfung.
 
 ## Fehler eingrenzen
 

@@ -23,14 +23,16 @@ type diskMeasurement struct {
 }
 
 type healthMeasurement struct {
-	CPU                *float64            `json:"cpu_percent,omitempty"`
-	MemoryTotal        uint64              `json:"memory_total,omitempty"`
-	MemoryAvailable    *uint64             `json:"memory_available,omitempty"`
-	Disks              []diskMeasurement   `json:"disks,omitempty"`
-	Storage            *storageMeasurement `json:"storage,omitempty"`
-	ExecutionReadiness []executionProbe    `json:"execution_readiness,omitempty"`
-	Codex              *codexReadiness     `json:"codex,omitempty"`
-	AgeMillis          int64               `json:"age_ms"`
+	TestProbe          *workspaceObservation `json:"test_probe,omitempty"`
+	LastTest           *testEvidence         `json:"last_test,omitempty"`
+	CPU                *float64              `json:"cpu_percent,omitempty"`
+	MemoryTotal        uint64                `json:"memory_total,omitempty"`
+	MemoryAvailable    *uint64               `json:"memory_available,omitempty"`
+	Disks              []diskMeasurement     `json:"disks,omitempty"`
+	Storage            *storageMeasurement   `json:"storage,omitempty"`
+	ExecutionReadiness []executionProbe      `json:"execution_readiness,omitempty"`
+	Codex              *codexReadiness       `json:"codex,omitempty"`
+	AgeMillis          int64                 `json:"age_ms"`
 }
 
 type healthSample struct {
@@ -341,6 +343,10 @@ func encodeHeartbeat(message heartbeat, limit int) []byte {
 			message.Health.Codex = nil
 			data, _ = json.Marshal(message)
 		}
+	}
+	if len(data) > limit && health.TestProbe != nil {
+		message.Health = &healthMeasurement{AgeMillis: -1, TestProbe: health.TestProbe}
+		data, _ = json.Marshal(message)
 	}
 	if len(data) > limit {
 		message.Health = nil

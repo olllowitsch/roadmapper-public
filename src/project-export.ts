@@ -161,12 +161,22 @@ export async function beginProjectExport(project: string, session: string, input
   return { id: record.id, state: record.state, detail: record.detail };
 }
 
-export function getProjectExport(project: string, id: string, session: string, response: ServerResponse, download: boolean) {
+function exportTicket(project: string, id: string, session: string) {
   const record = ticket;
   if (!record || record.id !== id || record.project !== project.toLowerCase() || record.session !== session || record.expires < Date.now()) {
     throw new ProjectError(404, 'Project export not found or expired.');
   }
-  if (!download) return { id, state: record.state, detail: record.detail };
+  return record;
+}
+
+export function projectExportStatus(project: string, id: string, session: string) {
+  const { state, detail } = exportTicket(project, id, session);
+  return { id, state, detail };
+}
+
+export function getProjectExport(project: string, id: string, session: string, response: ServerResponse, download: boolean) {
+  if (!download) return projectExportStatus(project, id, session);
+  const record = exportTicket(project, id, session);
   if (!record.files) throw new ProjectError(409, record.detail);
   const files = record.files;
   const manifest = {

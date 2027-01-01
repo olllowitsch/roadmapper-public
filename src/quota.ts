@@ -1,6 +1,6 @@
 import type { Client } from 'pg';
 import { withDatabase } from './database.js';
-import { stopRunForQuota } from './development-runs.js';
+import { holdForQuota } from './development-runs.js';
 import { automaticJobIdsSql } from './usage.js';
 import { ProjectError } from './projects.js';
 
@@ -11,6 +11,8 @@ export type QuotaSource = {
   id: string; name: string; hostname: string; queried_at: string | null;
   bucket: 'codex' | null; status: 'ok' | 'error' | null; windows: QuotaWindow[];
 };
+export const offlineReason = 'Weekly quota source offline.';
+export const reserveReached = 'Weekly quota reserve reached. The remaining quota was at or below the fixed reserve.';
 export const defaultWeeklyReserve = 20;
 
 function invalid(): never { throw new ProjectError(400, 'Invalid Codex quota observation.'); }
@@ -45,7 +47,9 @@ export async function saveQuota(client: Client, agent: string, fields: Record<st
       VALUES ($1,$2,$3,$4,$5,$6,to_timestamp($7))`, [...key, w.slot, w.minutes, w.used_percent, w.resets_at]);
   }
   if (guarded) {
-    const reason = previous ?? (await readReserve(client, agent)).reason;
+    const current = (await readReserve(client, agent)).reason;
+    // An expired pre-disconnect sample must never mask actual exhaustion.
+    const reason = current === reserveReached || previous === offlineReason ? current ?? previous : previous ?? current;
     if (reason) await recordSourceStop(client, agent, reason);
   }
 }
@@ -101,7 +105,7 @@ async function recordSourceStop(client: Client, source: string, reason: string) 
 export async function pauseOfflineSource(client: Client, source: string) {
   if (!(await client.query('SELECT 1 FROM public.schema_migrations WHERE version=37')).rowCount) return;
   await lockQuotaSource(client, source);
-  await recordSourceStop(client, source, 'Weekly quota source offline.');
+  await recordSourceStop(client, source, offlineReason);
 }
 
 type GuardProject = {
@@ -117,7 +121,7 @@ type Observation = QuotaSource & { last_seen_at: Date | null; received_at: Date 
 export function weeklyReserve(source: Observation | undefined, now: number, reserve: number) {
   const unknown = (reason: string) => ({ reason, remaining: null, reserve, difference: null, free: null });
   if (!source || quotaSourceOffline(source.last_seen_at, now))
-    return unknown('Weekly quota source offline.');
+    return unknown(offlineReason);
   if (source.status !== 'ok' || !source.queried_at) return unknown('Weekly quota measurement unavailable.');
   const checked = new Date(source.queried_at).getTime();
   // Legacy reports have no receipt time. Their query clock could lead the server by a minute.
@@ -133,8 +137,7 @@ export function weeklyReserve(source: Observation | undefined, now: number, rese
   const remaining = 100 - weeks[0].used_percent;
   // Compare provider usage directly to the whole-percent usage threshold.
   const difference = (100 - reserve) - weeks[0].used_percent;
-  const reason = difference <= 0
-    ? 'Weekly quota reserve reached. The remaining quota was at or below the fixed reserve.' : null;
+  const reason = difference <= 0 ? reserveReached : null;
   return { reason, remaining, reserve, difference, free: Math.max(0, difference) };
 }
 
@@ -194,12 +197,13 @@ export async function enforceReserve(client: Client, project: GuardProject, obse
   const reason = latched || observedReason || (await readReserve(client, project.quota_source)).reason ||
     await pendingQuotaStop(client, project.id);
   if (!reason) return null;
+  if (project.auto_workflow && await holdForQuota(client, project.id, reason)) return reason;
   if (!latched) {
     await client.query('UPDATE public.projects SET auto_workflow=false, quota_pause=$2 WHERE id=$1', [project.id, reason]);
     project.auto_workflow = false;
     project.quota_pause = reason;
   }
-  await stopRunForQuota(client, project.id, reason);
+  await holdForQuota(client, project.id, reason);
   // Reserved executions use the agent cancellation handshake until launch is authorized.
   await client.query(`WITH automatic AS (${automaticJobIdsSql})
       UPDATE public.jobs SET status=CASE WHEN execution_id IS NULL THEN 'cancelled' ELSE status END,
@@ -223,7 +227,9 @@ export function expireWeeklyReserves() {
       SELECT id, quota_source, auto_workflow, ai_profiles FROM public.projects
       WHERE quota_source IS NOT NULL AND auto_workflow AND NOT readonly AND NOT archived
       ORDER BY id FOR UPDATE SKIP LOCKED`);
-    for (const project of rows) await enforceReserve(client, project);
+    for (const project of rows) {
+      await enforceReserve(client, project);
+    }
     await client.query('COMMIT');
   });
 }
