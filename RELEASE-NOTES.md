@@ -2,7 +2,7 @@
 
 ## Brosoft Roadmapper 4.0.0 Recore
 
-**Release-Kandidat für `olllowitsch/roadmapper-public`, Tag `v4.0.0`, Schema 076.** Die Veröffentlichung und die persönliche Freigabe stehen aus. Die [Installationsanleitung](README.md) gilt für den freigegebenen Stand.
+[Release v4.0.0 und Downloads](https://github.com/olllowitsch/roadmapper-public/releases/tag/v4.0.0) · [Installationsanleitung](README.md) · PostgreSQL-Schema 076
 
 ### Entwicklung mit Recore
 
@@ -17,6 +17,10 @@ Das Release ist **ausschließlich für eine Neuinstallation** auf einem freien Z
 
 Die [Wiederherstellung](docs/ANSIBLE-M50.50.md) setzt eine vollständige Sicherung von 4.0.0 mit Schema 076 voraus. Die Sicherung auf einem getrennten freien Ziel prüfen. Restore und Aktivierung erfordern eigene Bestätigungen. Vor Aktivierung die Quellinstanz unabhängig sperren und die Agent-Identität abgleichen. Externe Arbeitsbereiche, Agenten und externe PKI separat sichern. Das native Projektpaketformat unterstützt Schema 076 nicht.
 
-### Offene Prüfungen und Freigabe
+### Prüfstand zur Veröffentlichung
 
-Vor der Veröffentlichung sind der reproduzierbare Vollbau mit den festgelegten Originalabhängigkeiten, Paket-, Lizenz- und Herkunftsnachweise sowie die unabhängige Prüfung und persönliche Entscheidung des Betreibers offen. Auf den Zielsystemen sind die Neuinstallation mit realem Ansible, APT, systemd und Nginx, die Sicherung und Wiederherstellung einschließlich Aktivierung sowie externe Agenten, Broker und Anbieteranmeldung praktisch zu prüfen. URLs und Dateinamen bezeichnen das geplante Release. Erst nach der Veröffentlichung lassen sich die tatsächlichen Downloads gegen die freigegebenen Prüfsummen prüfen.
+Zwei vollständige Builds mit den festgelegten Originalabhängigkeiten lieferten bytegleiche Dateien. Alle neun öffentlichen Downloads stimmen mit den geprüften Dateien überein.
+
+Auf einer frischen Ubuntu-26.04-VM wurden die Installation mit Ansible, PostgreSQL 18, Nginx und systemd sowie HTTPS-Anmeldung, MCP, lokaler Agent, Shell-Job und Git-Vorbereitung eines Milestones geprüft. Nach Wiederherstellung der Datenbank in einem separaten Cluster stimmten alle 52 Prüfsummen für Tabellen und Sequenzen mit dem Sicherungsmanifest überein.
+
+Auf dieser VM stehen ein vollständiger KI-Lauf mit CODE und VALIDATE sowie die Wiederherstellung und Aktivierung auf einem zweiten Host aus. Externe Agenten und der optionale Testbroker waren nicht Teil des Hosttests.

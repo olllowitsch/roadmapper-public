@@ -1,12 +1,12 @@
 # Roadmapper – Human-directed, AI-powered software development.
 
-**Brosoft Roadmapper V4.0.0 Recore · Release-Kandidat · PostgreSQL-Schema 076**
+**Brosoft Roadmapper V4.0.0 Recore · PostgreSQL-Schema 076**
 
 Du beschreibst ein Softwareziel mit seinen Prüfkriterien und entscheidest, welche Änderungen übernommen werden. Roadmapper verbindet den Plan mit Git-Arbeitsbereichen, ausführbaren Jobs und den Belegen der Prüfung. Die Weboberfläche und der native MCP-Zugang greifen auf denselben Projektstand zu. Für KI-Aufträge benötigst du einen eingerichteten Executor mit der passenden Anmeldung.
 
 [Release Notes](RELEASE-NOTES.md) · [Neuinstallation](#schnellinstallation-v400) · [Sicherung](#sicherung-und-wiederherstellung) · [Milestone-Jobs](#milestone-jobs-und-validierung) · [MCP](#mcp-und-freigaben)
 
-**Vor dem Einsatz** müssen das Release freigegeben, seine Dateien veröffentlicht und die Prüfsumme des Launchers unabhängig bestätigt sein. Die folgenden Downloadbefehle setzen das voraus.
+Die Dateien für die Neuinstallation findest du im [GitHub-Release v4.0.0](https://github.com/olllowitsch/roadmapper-public/releases/tag/v4.0.0). Prüfe vor dem Start die SHA-256-Prüfsumme des Launchers anhand eines unabhängig bestätigten Werts.
 
 ## Schnellinstallation (V4.0.0)
 
